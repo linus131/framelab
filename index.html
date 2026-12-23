@@ -73,6 +73,11 @@ input[type=range]{accent-color:var(--accent);height:44px;width:100%}
 .plot canvas{width:100%;height:46px;display:block;margin:4px 0;touch-action:pan-y}.plot small{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
 .plot canvas.cut{height:170px}.curve{width:100%;height:190px;display:block;touch-action:pan-y}.note.chart-y{margin-bottom:0}.note.chart-x{margin-top:0}
 .chip[aria-pressed=true]{background:var(--tint);color:var(--accent);font-weight:600}
+.rcsection{width:100%;height:220px;display:block}
+.verdict{font-weight:600;font-size:17px;margin:6px 0}.verdict.no,.check.no b{color:var(--bad)}
+.pair{display:flex;gap:8px}.pair button{flex:1;padding:0 6px}
+.check{padding:9px 0;border-bottom:1px solid var(--line);font-size:15px;font-variant-numeric:tabular-nums}.check div{display:flex;justify-content:space-between;gap:8px}.check div+div,.check small{color:var(--muted);font-size:14px}.check b{font-weight:600}
+.check i{display:block;height:4px;border-radius:2px;background:var(--line);margin-top:6px}.check em{display:block;height:4px;border-radius:2px;background:var(--accent)}.check.no em{background:var(--bad)}
 #key .ring{display:inline-block;width:12px;height:12px;border:3px solid var(--bad);border-radius:50%;margin-right:8px;vertical-align:-1px}
 .gov{width:100%;display:flex;text-align:left;justify-content:space-between;align-items:center;margin-top:6px;font-size:15px;min-height:52px}.gov small{display:block;font-size:13px;color:var(--muted);text-align:right}
 dialog{border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);padding:20px;width:min(760px,calc(100vw - 24px));max-height:calc(100% - 24px);overflow:auto}
@@ -278,6 +283,14 @@ const Core = (() => {
     }
   }
 
+  /** Reinforced concrete design kept with a member; see concrete.js. */
+  function readDesign(raw) {
+    const out = {}, bars = [3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 18], whole = (v, a, b) => Number.isInteger(v) && v >= a && v <= b;
+    for (const k of ['b', 'h', 'fc', 'fy', 'factor', 's', 'cover']) { if (!(raw[k] > 0 || (k === 'cover' && raw[k] === 0)) || !isFinite(raw[k])) throw new Error('bad design'); out[k] = raw[k]; }
+    for (const [k, a, b] of [['botN', 2, 16], ['topN', 2, 16], ['botRows', 1, 3], ['topRows', 1, 3], ['sideN', 0, 8], ['legs', 2, 6]]) { if (!whole(raw[k], a, b)) throw new Error('bad design'); out[k] = raw[k]; }
+    for (const k of ['botBar', 'topBar', 'sideBar', 'tieBar']) { if (!bars.includes(raw[k])) throw new Error('bad design'); out[k] = raw[k]; }
+    return out;
+  }
   function readShape(raw) { // every stated size must be a positive number
     const out = { kind: raw.kind };
     for (const k of { Rectangle: ['b', 'h'], 'I-shape': ['b', 'h', 't', 'tw'], Box: ['b', 'h', 't'], 'Round bar': ['h'], Pipe: ['h', 't'] }[raw.kind]) { if (!(raw[k] > 0 && isFinite(raw[k]))) throw new Error('bad shape'); out[k] = raw[k]; }
@@ -312,6 +325,7 @@ const Core = (() => {
       hingeI: !!q.hingeI, hingeJ: !!q.hingeJ,
       distributed: q.distributed.map(d => distributed(dir(d.direction), num(d.w1), num(d.w2))),
       points: q.points.map(p => point(dir(p.direction), num(p.p), num(p.at))),
+      ...(q.rc ? { rc: readDesign(q.rc) } : {}),
     }));
     const ids = [...m.nodes, ...m.members].map(e => e.id);
     if (new Set(ids).size !== ids.length || m.members.some(q => !node(m, q.i) || !node(m, q.j) || q.i === q.j)) throw new Error('bad links');
@@ -1124,7 +1138,189 @@ const Advanced = (() => {
 })();
 </script>
 <script>
-// FrameLab web interface. The model and linear analysis live in core.js, nonlinear analysis in advanced.js.
+// FrameLab reinforced concrete design of rectangular sections to ACI 318-19. No DOM.
+// SI in and out; ACI's formulas are in inches, pounds and psi, so the checks convert inside.
+// Signs: N compression positive, M sagging positive (tension at the bottom), y up from mid-depth.
+const Concrete = (() => {
+  'use strict';
+  const IN = 0.0254, LB = 4.4482216152605, PSI = LB / IN ** 2, LBIN = LB * IN, ES = 29e6, ECU = 0.003, SHEAR_PHI = 0.75;
+  // Bar number, diameter in, area in²
+  const BARS = [[3, 0.375, 0.11], [4, 0.5, 0.20], [5, 0.625, 0.31], [6, 0.75, 0.44], [7, 0.875, 0.60], [8, 1, 0.79], [9, 1.128, 1.00], [10, 1.27, 1.27], [11, 1.41, 1.56], [14, 1.693, 2.25], [18, 2.257, 4.00]]
+    .map(([no, d, a]) => ({ no, d, a, metric: { 3: 10, 4: 13, 5: 16, 6: 19, 7: 22, 8: 25, 9: 29, 10: 32, 11: 36, 14: 43, 18: 57 }[no] }));
+  const bar = no => BARS.find(e => e.no === no), TIES = [3, 4, 5, 6];
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  /** Starting design for a member: its own size if it is a rectangle, and f′c from E = 57,000√f′c when E is that of concrete. */
+  function start(section, material, metric = false) {
+    const own = section.shape?.kind === 'Rectangle', f = (material.E / PSI / 57000) ** 2;
+    return { b: own ? section.shape.b : metric ? 0.3 : 12 * IN, h: own ? section.shape.h : metric ? 0.5 : 20 * IN, cover: metric ? 0.04 : 1.5 * IN,
+      fc: f >= 2500 && f <= 12000 ? Math.round(f / 10) * 10 * PSI : 4000 * PSI, fy: 60000 * PSI, factor: 1,
+      botN: 3, botBar: 7, botRows: 1, topN: 2, topBar: 5, topRows: 1, sideN: 0, sideBar: 5, tieBar: 3, legs: 2, s: metric ? 0.2 : 8 * IN };
+  }
+
+  /** Everything in inches, pounds and psi. */
+  function inches(rc) {
+    const q = { ...rc, b: rc.b / IN, h: rc.h / IN, cover: rc.cover / IN, s: rc.s / IN, fc: rc.fc / PSI, fy: rc.fy / PSI };
+    q.tie = bar(rc.tieBar); q.edge = q.cover + q.tie.d; q.Ag = q.b * q.h;
+    q.beta = clamp(0.85 - 0.05 * (q.fc - 4000) / 1000, 0.65, 0.85); q.root = Math.min(Math.sqrt(q.fc), 100); q.ety = q.fy / ES;
+    q.bars = placed(q); q.Ast = q.bars.reduce((t, e) => t + e.a, 0);
+    q.face = side => { const list = q.bars.filter(e => e.side === side), A = list.reduce((t, e) => t + e.a, 0), y = A ? list.reduce((t, e) => t + e.a * e.y, 0) / A : 0; return { A, d: q.h / 2 + (side === 'bot' ? -y : y), n: list.length }; };
+    return q;
+  }
+  /** Bar centres. Rows fill from the outside in; side bars sit evenly between the top and bottom rows. */
+  function placed(q) {
+    const out = [], inner = { bot: 0, top: 0 };
+    for (const side of ['bot', 'top']) {
+      const B = bar(q[side + 'Bar']), n = q[side + 'N'], per = Math.ceil(n / q[side + 'Rows']), sign = side === 'bot' ? -1 : 1;
+      let left = n, y = q.h / 2 - q.edge - B.d / 2;
+      while (left > 0) {
+        const k = Math.min(per, left), half = q.b / 2 - q.edge - B.d / 2;
+        for (let i = 0; i < k; i++) out.push({ side, x: k === 1 ? 0 : -half + 2 * half * i / (k - 1), y: sign * y, a: B.a, d: B.d });
+        left -= k; inner[side] = y; if (left > 0) y -= B.d + Math.max(1, B.d);
+      }
+      if (!n) inner[side] = q.h / 2 - q.edge;
+    }
+    const S = bar(q.sideBar), half = q.b / 2 - q.edge - S.d / 2;
+    for (let i = 1; i <= q.sideN; i++) { const y = -inner.bot + (inner.top + inner.bot) * i / (q.sideN + 1); for (const x of [-half, half]) out.push({ side: 'side', x, y, a: S.a, d: S.d }); }
+    return out;
+  }
+  /** Nominal strength with the neutral axis c below the compression face. sense +1: sagging, top in compression. */
+  function nominal(q, c, sense) {
+    const a = Math.min(q.beta * c, q.h), C = 0.85 * q.fc * a * q.b;
+    let P = C, M = C * (q.h - a) / 2, deep = 0;
+    for (const e of q.bars) {
+      const depth = q.h / 2 - sense * e.y, strain = ECU * (c - depth) / c, f = clamp(strain * ES, -q.fy, q.fy) - (depth < a ? 0.85 * q.fc : 0);
+      P += f * e.a; M += f * e.a * (q.h / 2 - depth); deep = Math.max(deep, depth);
+    }
+    const et = deep ? ECU * (deep - c) / c : 0;
+    return { P, M: sense * M, et, phi: clamp(0.65 + 0.25 * (et - q.ety) / 0.003, 0.65, 0.9) };
+  }
+  /** Design strength outline (φPn, φMn) as a closed loop, cut off at the greatest axial load allowed for tied members. */
+  function outline(q) {
+    const Po = 0.85 * q.fc * (q.Ag - q.Ast) + q.fy * q.Ast, cap = 0.8 * 0.65 * Po, n = 100, grid = Array.from({ length: n + 1 }, (_, k) => q.h * 0.02 * 500 ** (k / n));
+    const squash = q.bars.reduce((t, e) => t + e.a * (q.fy - 0.85 * q.fc) * e.y, 0), pull = -q.fy * q.bars.reduce((t, e) => t + e.a * e.y, 0);
+    const at = sense => c => { const r = nominal(q, c, sense); return { P: r.phi * r.P, M: r.phi * r.M }; };
+    const loop = [{ P: -0.9 * q.fy * q.Ast, M: 0.9 * pull }, ...grid.map(at(1)), { P: 0.65 * Po, M: 0.65 * squash }, ...grid.map(at(-1)).reverse()], pts = [];
+    loop.forEach((a, k) => { const b = loop[(k + 1) % loop.length]; if (a.P <= cap) pts.push(a); if ((a.P <= cap) !== (b.P <= cap)) { const t = (cap - a.P) / (b.P - a.P); pts.push({ P: cap, M: a.M + t * (b.M - a.M) }); } });
+    return { pts, cap, pull: 0.9 * q.fy * q.Ast };
+  }
+  /** Least and greatest design moment at axial load P, or null when P alone is too much. */
+  function reach({ pts }, P) {
+    let lo = Infinity, hi = -Infinity;
+    pts.forEach((a, k) => { const b = pts[(k + 1) % pts.length]; if ((a.P - P) * (b.P - P) > 0) return; for (const M of a.P === b.P ? [a.M, b.M] : [a.M + (b.M - a.M) * (P - a.P) / (b.P - a.P)]) { lo = Math.min(lo, M); hi = Math.max(hi, M); } });
+    return hi >= lo ? { lo, hi } : null;
+  }
+  /** Net tensile strain in the outermost bar when the section reaches its strength under P (φ taken as 0.9). */
+  function strain(q, P, sense) {
+    let a = 1e-4 * q.h, b = 50 * q.h;
+    for (let k = 0; k < 60; k++) { const c = (a + b) / 2; if (nominal(q, c, sense).P < P / 0.9) a = c; else b = c; }
+    return nominal(q, (a + b) / 2, sense).et;
+  }
+
+  /** demand: { pairs: [{ N, M }], V }, factored, SI. Each check: { key, name, need, have, unit, ratio, ok, why }.
+   *  unit: force | moment | area | small | strain | ratio | count. `floor` marks checks where more than `need` is good. */
+  function check(rc, demand) {
+    const q = inches(rc), out = [], shape = outline(q), pairs = demand.pairs.map(p => ({ P: p.N / LB, M: p.M / LBIN })), V = demand.V / LB;
+    const units = { force: LB, moment: LBIN, area: IN ** 2, small: IN };
+    const most = (key, name, unit, need, have, why = '') => out.push({ key, name, unit, need: need * (units[unit] ?? 1), have: have * (units[unit] ?? 1), ratio: need <= 1e-9 * Math.abs(have) ? 0 : have > 0 ? need / have : Infinity, floor: false, why });
+    const least = (key, name, unit, need, have, why = '') => out.push({ key, name, unit, need: need * (units[unit] ?? 1), have: have * (units[unit] ?? 1), ratio: have > 0 ? need / have : need > 0 ? Infinity : 0, floor: true, why });
+    const Pmax = Math.max(0, ...pairs.map(p => p.P)), Pmin = Math.min(0, ...pairs.map(p => p.P)), column = Pmax >= 0.1 * q.fc * q.Ag, face = { bot: q.face('bot'), top: q.face('top') };
+    const beamName = { bot: 'bottom', top: 'top' };
+    // Strength
+    const governing = {};
+    for (const [side, sense, name] of [['bot', 1, 'Sagging moment'], ['top', -1, 'Hogging moment']]) {
+      let g = null;
+      for (const p of pairs) {
+        const m = sense * p.M; if (!(m > 0)) continue;
+        const r = reach(shape, p.P), have = r ? sense > 0 ? r.hi : -r.lo : 0, ratio = have > 0 && m >= (sense > 0 ? r.lo : -r.hi) ? m / have : Infinity;
+        if (!g || ratio > g.ratio) g = { m, P: p.P, have, ratio };
+      }
+      if (g && g.m > 1e-6 * q.fc * q.b * q.h ** 2) { governing[side] = g; most(side + 'M', name, 'moment', g.m, g.have, Math.abs(g.P) > 0.005 * q.fc * q.Ag ? 'axial' : ''); out.at(-1).ratio = g.ratio; out.at(-1).N = g.P * LB; }
+    }
+    if (Pmax > 0.005 * q.fc * q.Ag) most('push', 'Axial compression', 'force', Pmax, shape.cap, 'φPn,max = 0.52 Po');
+    if (-Pmin > 0.005 * q.fc * q.Ag) most('pull', 'Axial tension', 'force', -Pmin, shape.pull);
+    // Shear. The shallower, lighter face is used for both, and the axial load that helps least.
+    const faces = [face.bot, face.top].filter(f => f.A > 0), d = Math.min(...faces.map(f => f.d), q.h), fyt = Math.min(q.fy, 60000), Av = q.legs * q.tie.a;
+    const Avmin = Math.max(0.75 * q.root, 50) * q.b / fyt, Nv = Math.min(...pairs.map(p => p.P), Infinity), axial = Math.min((isFinite(Nv) ? Nv : 0) / (6 * q.Ag), 0.05 * q.fc), enough = Av / q.s >= Avmin * (1 - 1e-9);
+    const size = Math.min(1, Math.sqrt(2 / (1 + d / 10))), rho = Math.min(...faces.map(f => f.A)) / (q.b * d);
+    const Vc = clamp((enough ? 2 * q.root : 8 * size * Math.cbrt(rho) * q.root) + axial, 0, 5 * q.root) * q.b * d, limit = 8 * q.root * q.b * d, Vs = Math.min(Av * fyt * d / q.s, limit);
+    most('V', 'Shear', 'force', V, SHEAR_PHI * (Vc + Vs)); Object.assign(out.at(-1), { Vc: SHEAR_PHI * Vc * LB, Vs: SHEAR_PHI * Vs * LB });
+    const heavy = V / SHEAR_PHI - Vc > 4 * q.root * q.b * d, needed = V > SHEAR_PHI * q.root * q.b * d;
+    let gap = Math.min(heavy ? d / 4 : d / 2, heavy ? 12 : 24);
+    if (column) gap = Math.min(gap, 16 * Math.min(...q.bars.map(e => e.d)), 48 * q.tie.d, q.b, q.h);
+    if (needed || column) most('s', 'Stirrup spacing', 'small', q.s, gap);
+    if (needed) { least('Av', 'Stirrup area per spacing', 'area', Avmin * q.s, Av); most('across', 'Spacing of stirrup legs', 'small', (q.b - 2 * q.cover - q.tie.d) / (q.legs - 1), Math.min(heavy ? d / 2 : d, heavy ? 12 : 24)); }
+    // Steel amounts
+    if (column) {
+      least('rho1', 'Column steel, 1 % least', 'area', 0.01 * q.Ag, q.Ast); most('rho8', 'Column steel, 8 % most', 'area', q.Ast, 0.08 * q.Ag);
+      least('tie', 'Tie size', 'small', Math.max(...q.bars.map(e => e.d)) > 1.3 ? 0.5 : 0.375, q.tie.d);
+    } else for (const side of ['bot', 'top']) {
+      const g = governing[side]; if (!g) continue;
+      const f = face[side], floor = Math.max(3 * Math.sqrt(q.fc), 200) / Math.min(q.fy, 80000) * q.b * f.d;
+      if (g.have < 4 / 3 * g.m || f.A >= floor) least(side + 'min', `Least ${beamName[side]} steel`, 'area', floor, f.A); // 9.6.1.3 waives it when strength is a third above demand
+      least(side + 'et', `Ductility, ${beamName[side]} bars`, 'strain', q.ety + 0.003, Math.min(strain(q, g.P, side === 'bot' ? 1 : -1), 0.05));
+    }
+    // Placing
+    for (const side of ['bot', 'top']) {
+      const n = q[side + 'N'], B = bar(q[side + 'Bar']), per = Math.ceil(n / q[side + 'Rows']); if (per < 2) continue;
+      const room = q.b - 2 * q.edge, clear = (room - per * B.d) / (per - 1);
+      least(side + 'gap', `Clear gap, ${beamName[side]} bars`, 'small', column ? Math.max(1.5, 1.5 * B.d) : Math.max(1, B.d), clear);
+      const fs = 2 / 3 * q.fy;
+      if (!column && governing[side]) most(side + 'crack', `Crack control, ${beamName[side]} bars`, 'small', (room - B.d) / (per - 1), Math.min(15 * 40000 / fs - 2.5 * q.edge, 12 * 40000 / fs));
+    }
+    const ys = q.bars.map(e => ({ y: e.y, r: e.d / 2 })), low = Math.max(...ys.filter((_, k) => q.bars[k].side === 'bot').map(e => e.y + e.r), -q.h / 2), high = Math.min(...ys.filter((_, k) => q.bars[k].side === 'top').map(e => e.y - e.r), q.h / 2);
+    if (high - low < 6 || q.sideN) least('mid', q.sideN ? 'Clear gap, side bars' : 'Gap between top and bottom bars', 'small', column ? 1.5 : 1, q.sideN ? (high - low - q.sideN * bar(q.sideBar).d) / (q.sideN + 1) : high - low);
+    if (!column && q.h > 36 && (governing.bot || governing.top)) least('skin', 'Side bars, needed over 36 in (0.9 m) deep', 'count', 1, q.sideN);
+    if (q.cover < 1.5 - 1e-6) least('cover', 'Clear cover', 'small', 1.5, q.cover);
+    for (const c of out) c.ok = c.ratio <= 1 + 1e-6;
+    return { checks: out, ok: out.every(c => c.ok), column, d: d * IN, Ast: q.Ast * IN ** 2, percent: q.Ast / q.Ag, outline: shape.pts.map(p => ({ N: p.P * LB, M: p.M * LBIN })), bars: q.bars.map(e => ({ side: e.side, x: e.x * IN, y: e.y * IN, d: e.d * IN })) };
+  }
+
+  /** Lightest bars and widest stirrups that pass. With resize, the smallest depth that works is found too. Null when nothing fits. */
+  function suggest(rc, demand, { resize = false, metric = false } = {}) {
+    const step = metric ? 0.05 : 2 * IN, tight = metric ? 0.025 : IN, bad = (r, keys) => r.checks.some(c => !c.ok && keys.includes(c.key));
+    const faces = []; for (const B of BARS.slice(1, 9)) for (let n = 2; n <= 10; n++) for (const rows of n > 3 ? [1, 2] : [1]) faces.push({ no: B.no, n, rows, a: B.a * n });
+    faces.sort((a, b) => a.a - b.a || a.rows - b.rows || a.n - b.n);
+    const put = (q, side, f) => ({ ...q, [side + 'N']: f.n, [side + 'Bar']: f.no, [side + 'Rows']: f.rows });
+    const keysOf = side => [side + 'M', side + 'min', side + 'et', side + 'gap', side + 'crack', 'mid', 'push', 'pull'];
+    const Pmax = Math.max(0, ...demand.pairs.map(p => p.N));
+    const attempt = base => {
+      const column = Pmax >= 0.1 * base.fc * base.b * base.h, sideN = !column && base.h > 36 * IN ? Math.ceil((base.h / IN - 12) / 12) : 0;
+      let q = null;
+      if (column) {
+        search: for (const k of [0, 1, 2, 3]) for (const f of faces) { // equal faces; side bars match them
+          if (f.rows > 1) continue;
+          const t = put(put({ ...base, sideN: k, sideBar: f.no, tieBar: f.no > 10 ? 4 : 3 }, 'bot', f), 'top', f), steel = 2 * f.a + 2 * k * bar(f.no).a, gross = base.b * base.h / IN ** 2;
+          if (steel < 0.01 * gross || steel > 0.04 * gross) continue; // over 4 % is hard to lap and place
+          if (!bad(check(t, demand), [...keysOf('bot'), ...keysOf('top'), 'rho1', 'rho8', 'tie'])) { q = t; break search; }
+        }
+      } else {
+        const bare = { ...base, sideN, sideBar: 4 }, small = { n: 2, no: 4, rows: 1 };
+        const pick = (from, side) => { for (const f of faces) { const t = put(from, side, f); if (!bad(check(t, demand), keysOf(side))) return t; } return null; };
+        q = pick(put(bare, 'top', small), 'bot'); q = q && pick(q, 'top');
+      }
+      if (!q) return null;
+      for (const [tieBar, legs] of [[3, 2], [4, 2], [4, 4], [5, 4]]) for (let s = (metric ? 0.6 : 24 * IN); s > (metric ? 0.099 : 3.99 * IN); s -= tight) {
+        if (tieBar < q.tieBar) continue;
+        const t = { ...q, tieBar, legs, s: Math.round(s / tight) * tight }; if (check(t, demand).ok) return t;
+      }
+      return null;
+    };
+    if (!resize) return attempt(rc);
+    const least = metric ? 0.3 : 12 * IN, round = v => Math.max(least, Math.round(v / step) * step);
+    for (let h = least; h < 2.5; h += step) {
+      const column = Pmax >= 0.1 * rc.fc * h * h, t = attempt({ ...rc, h, b: column ? h : round(h * 0.55) }); // columns square, beams about half as wide as deep
+      if (t) return t;
+    }
+    return null;
+  }
+  /** Model section and material for the design: gross, uncracked. */
+  const E = rc => 57000 * Math.sqrt(rc.fc / PSI) * PSI;
+  return { BARS, TIES, bar, start, check, suggest, E, inches, nominal, outline, reach };
+})();
+</script>
+<script>
+// FrameLab web interface. The model and linear analysis live in core.js, nonlinear analysis in advanced.js, concrete design in concrete.js.
 {
 const C = Core, $ = id => document.getElementById(id), root = document.documentElement;
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -1160,6 +1356,7 @@ const TOOLS = {
   'Line load': ['<path d="M4 5h16M5 5v10m-2-2 2 2 2-2M12 5v10m-2-2 2 2 2-2M19 5v10m-2-2 2 2 2-2M3 19h18"/>', 'Tap a member to load its full length.'],
   'Moving load': ['<path d="M3 6h11v10H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/>', 'Tap a member to run the load over it.'],
   Erase: ['<path d="m14 4 6 6-9 9H7l-4-4zM9 9l6 6"/>', 'Tap a node or member to remove it.'],
+  'Concrete design': ['<path d="M6 3h12v18H6z"/><path d="M9 6.500v.01M15 6.500v.01M9 17.500v.01M12 17.500v.01M15 17.500v.01" stroke-width="3"/>', 'Tap a beam or column to design it in reinforced concrete.'],
   Analysis: ['<path d="M4 4v16h16"/><path d="M4 20C6 10 9 7 20 6.500"/>', 'Choose the type of analysis in the panel.'],
 };
 const SUPPORTS = { Pinned: [1, 1], 'Roller (free x)': [0, 1], 'Roller (free y)': [1, 0], Fixed: [1, 1, 1], Free: [] };
@@ -1185,13 +1382,13 @@ const settings = () => S.model.analysis ?? C.defaultAnalysis(), advanced = () =>
 const envelopeOn = () => S.envelopeView && R.envelope && DIAGRAMS[S.diagram];
 
 /** Applies an undoable change. Consecutive edits with one key (typing, a drag) are one undo step. */
-function edit(key, f) {
+function edit(key, f, quiet = false) { // quiet: leaves the forces as they are
   const next = C.clone(S.model), before = JSON.stringify(S.model);
   f(next); C.normalize(next);
   if (JSON.stringify(next) === before) return;
   if (!key || key !== lastKey) { undo.push(JSON.parse(before)); if (undo.length > 200) undo.shift(); }
   lastKey = key; redo = []; S.model = next;
-  changed();
+  if (quiet) { save(); refresh(); } else changed();
 }
 function step(from, to) {
   if (!from.length) return;
@@ -1816,7 +2013,7 @@ const materialMenu = (p, get, set, other, truss) => p.preset('Material', materia
 const sectionMenu = (p, get, set, other, truss) => p.preset('Section', names(C.sections), () => get().name, v => v === CUSTOM ? customDialog(other[0](), get(), truss, (m, s) => { set(s); other[1](m); }) : set(C.section(v)), [CUSTOM]);
 
 function renderOptions() {
-  const t = S.tool, picker = R.solution && (t === 'Select' || t === 'Analysis' || (t === 'Moving load' && R.path));
+  const t = S.tool, picker = R.solution && (t === 'Select' || t === 'Analysis' || t === 'Concrete design' || (t === 'Moving load' && R.path));
   opts.render([t, !!picker, !!R.path, S.units].join(), p => {
     let h = '';
     if (t === 'Beam / Frame' || t === 'Truss') {
@@ -1854,6 +2051,7 @@ function renderPlay() {
 function renderSide() {
   const sel = S.sel, solved = !!R.solution, base = [S.units, solved, S.tool === 'Moving load', !!R.adv];
   if (S.tool === 'Analysis') { const a = settings(); return side.render(['analysis', S.units, a.type, a.plastic, a.pattern, S.solved, !!R.adv, R.progress != null, !!S.model.moving, S.model.nodes.map(n => n.id), R.adv?.events.length, elasticNames()].join(), analysisForm); }
+  if (S.tool === 'Concrete design') { const q = beamPicked(); return side.render(['concrete', S.units, q?.id, !!R.solution, !!R.error, R.progress != null, !!R.envelope].join(), p => concreteForm(p, q)); }
   if (S.tool === 'Moving load') { const t = S.model.moving; return side.render([...base, t?.axles.map(a => a.id), !!R.path, !!R.envelope].join(), movingForm); }
   if (sel?.kind === 'node') { const s = node(sel.id).support; return side.render([...base, 'n', sel.id, nl(sel.id), s.ux, s.uy, s.rz].join(), p => nodeForm(p, sel.id)); }
   if (sel) { const q = member(sel.id); return side.render([...base, 'm', sel.id, ml(sel.id), nl(q.i), nl(q.j), q.kind, ...q.distributed.map(d => d.id), ...q.points.map(d => d.id)].join(), p => memberForm(p, sel.id)); }
@@ -2037,6 +2235,98 @@ function analysisForm(p) {
   if (S.model.moving) notes.push('The moving load is left out of this type of analysis.');
   return h + notes.map(t => `<p class="note">${esc(t)}</p>`).join('');
 }
+// ---------- Concrete design ----------
+const metric = () => !S.units.startsWith('US'), barName = no => metric() ? `#${no} (${Concrete.bar(no).metric} mm)` : `#${no}`;
+const beamPicked = () => { const q = S.sel?.kind === 'member' ? member(S.sel.id) : null; return q?.kind === 'frame' ? q : null; };
+const designOf = q => q.rc ?? Concrete.start(q.section, q.material, metric());
+/** Factored forces the member must resist. With a moving load, the extremes over every train position are combined. */
+function demandOf(q, factor) {
+  const e = R.envelope?.members.get(q.id), r = R.solution?.members.get(q.id);
+  if (!r) return null;
+  if (e) {
+    const pairs = []; for (const N of [e.axial.lowest, e.axial.highest]) for (const M of [e.moment.lowest, e.moment.highest]) pairs.push({ N: -factor * tidy(N.value), M: factor * tidy(M.value) });
+    return { pairs, V: factor * Math.max(Math.abs(e.shear.lowest.value), Math.abs(e.shear.highest.value)) };
+  }
+  const at = r.stations().map(({ x, after }) => ({ N: -factor * tidy(r.axial(x, after)), M: factor * tidy(r.moment(x)), V: Math.abs(factor * tidy(r.shear(x, after))) }));
+  return { pairs: at, V: Math.max(0, ...at.map(a => a.V)) };
+}
+function concreteForm(p, q0) {
+  if (!q0) return `<h2>Concrete design</h2><p>${S.sel ? 'That is not a beam or frame member. ' : ''}Tap a beam or column in the drawing to design its reinforced concrete section.</p>${R.solution ? '' : p.button(R.progress != null ? 'Running…' : 'Solve', () => { if (!S.solved) solveNow(); }, 'full go')}`;
+  const u = U(), id = q0.id, rc = () => designOf(member(id) ?? q0), set = (k, v) => edit(typeof v === 'number' ? `m${id}rc${k}` : null, m => { const q = C.member(m, id); q.rc = { ...designOf(q), ...(typeof k === 'object' ? k : { [k]: v }) }; }, true);
+  let now = null; // worked out once per refresh, before the items below use it
+  const work = () => { const d = demandOf(member(id), rc().factor); now = { d, r: Concrete.check(rc(), d ?? { pairs: [], V: 0 }) }; };
+  const field = (name, k, unit, good = v => v > 0) => p.num(name, unit, () => rc()[k], v => { if (good(v)) set(k, v); });
+  const choose = (label, k, list, text) => p.select(label, list.map(n => [String(n), text(n)]), () => String(rc()[k]), v => set(k, +v));
+  const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i), sizes = Concrete.BARS.map(b => b.no);
+  const face = (title, k) => `<h2>${title}</h2>${p.row('Bars', choose(`${title}: how many`, k + 'N', range(2, 16), String) + choose(`${title}: size`, k + 'Bar', sizes, barName))}${p.row('Rows', choose(`${title}: rows`, k + 'Rows', [1, 2, 3], String))}`;
+  const propose = resize => () => {
+    if (!now?.d) return;
+    const best = Concrete.suggest(rc(), now.d, { resize, metric: metric() });
+    if (!best) return toast(resize ? 'No size up to 2.5 m deep works for these forces' : 'No bars fit this size. Make it bigger, or suggest the size too.');
+    set(best); toast(`${num(best.b / u.small[1], 3)} × ${num(best.h / u.small[1], 3)} ${u.small[0]}, ${best.botN + best.topN + 2 * best.sideN} bars, stirrups every ${show(best.s, u.small, 3)}`);
+  };
+  const same = () => { const q = member(id), c = rc(), g = q?.section.shape; return g?.kind === 'Rectangle' && Math.abs(g.b - c.b) < 1e-6 && Math.abs(g.h - c.h) < 1e-6 && Math.abs(q.material.E / Concrete.E(c) - 1) < 0.002; };
+  const adopt = () => { const c = rc(), E = Concrete.E(c), known = C.materials.find(m => m.name.startsWith('Concrete') && Math.abs(m.E / E - 1) < 1e-3); editMember(id, null, q => {
+    q.rc = { ...c }; q.section = { ...C.shaped('Rectangle', c.b, c.h), name: `Rectangle ${num(c.b / u.small[1], 3)}×${num(c.h / u.small[1], 3)} ${u.small[0]}` }; q.material = known ? C.clone(known) : { name: 'Custom', E, density: 2400 };
+  }); };
+  let h = `<h2 data-k="${p.add({ update: work })}">Concrete design, ${ml(id)}</h2><canvas class="rcsection" data-k="${p.add({ update: el => drawSection(el, rc(), now.r) })}" aria-label="Section with bars"></canvas>`;
+  if (R.solution) h += `<p class="verdict" role="status" data-k="${p.add({ update: el => { const bad = now.r.checks.filter(c => !c.ok), top = now.r.checks.filter(c => !c.floor).reduce((a, c) => !a || c.ratio > a.ratio ? c : a, null); el.textContent = bad.length ? `Fails: ${bad.map(c => c.name.toLowerCase()).join('; ')}` : `All ${now.r.checks.length} checks pass${top ? `. Closest: ${top.name.toLowerCase()}, ${num(top.ratio * 100, 3)} %` : ''}`; el.classList.toggle('no', bad.length > 0); } })}"></p>
+    <div class="pair">${p.button('Suggest bars', propose(false))}${p.button('Suggest size too', propose(true), 'go')}</div>`;
+  else h += `<p>${R.error ? 'Fix the problem shown on the drawing to get forces.' : 'The checks need the forces in this member.'}</p>${R.error ? '' : p.button(R.progress != null ? 'Running…' : 'Solve', () => { if (!S.solved) solveNow(); }, 'full go')}`;
+  h += `<h2>Section</h2>${field('Width b', 'b', u.small)}${field('Depth h', 'h', u.small)}${field('Clear cover to stirrups', 'cover', u.small, v => v >= 0 && v < Math.min(rc().b, rc().h) / 3)}${field('Concrete strength f′c', 'fc', u.stress)}${field('Bar yield fy', 'fy', u.stress)}
+    ${face('Bottom bars', 'bot')}${face('Top bars', 'top')}
+    <h2>Side bars</h2>${p.row('On each side', choose('Side bars on each side', 'sideN', range(0, 8), String) + choose('Side bars: size', 'sideBar', sizes, barName))}
+    <h2>Stirrups or ties</h2>${p.row('Size', choose('Stirrup size', 'tieBar', Concrete.TIES, barName))}${p.row('Vertical legs', choose('Stirrup legs', 'legs', range(2, 6), String))}${field('Spacing', 's', u.small)}`;
+  if (R.solution) h += `<h2>Forces</h2>${field('Load factor', 'factor', TIMES)}<p class="note">Multiplies every force below. Leave it at 1 only if the drawn loads are already factored, as ACI requires.</p>
+    ${p.out('Greatest moment Mu', () => now.d ? show(Math.max(0, ...now.d.pairs.map(a => a.M)), u.moment) : '–')}${p.out('Least moment Mu', () => now.d ? show(Math.min(0, ...now.d.pairs.map(a => a.M)), u.moment) : '–')}${p.out('Greatest shear Vu', () => now.d ? show(now.d.V, u.force) : '–')}${p.out('Greatest compression Pu', () => now.d ? show(Math.max(0, ...now.d.pairs.map(a => a.N)), u.force) : '–')}
+    <h2>Checks to ACI 318-19</h2><div data-k="${p.add({ update: el => { const html = now.r.checks.map(checkRow).join(''); if (el.dataset.was !== html) { el.dataset.was = html; el.innerHTML = html; } } })}"></div>
+    <h2>Axial force and moment</h2><canvas class="curve" data-k="${p.add({ update: el => interaction(el, now) })}" aria-label="Strength outline with the member's forces"></canvas><p class="note">Line: design strength φPn, φMn. Dots: forces along the member. Compression is up, sagging is right.</p>`;
+  h += `<div data-k="${p.add({ update: el => { el.hidden = same(); } })}"><p class="note">The structure was solved with a different size or stiffness for this member. Use this size to update the forces, then check again.</p>${p.button('Use this size in the structure', adopt, 'full')}</div>
+    ${R.envelope ? '<p class="note">The moving load is included: the extremes over all positions are combined, which is on the safe side.</p>' : ''}${R.adv ? '<p class="note">Forces are those at the current step of the slider.</p>' : ''}
+    <p class="note">Shear is checked at its peak, not a distance d from the support, and one stirrup spacing is used along the whole member. Not checked: column slenderness (use nonlinear analysis with large movements for P-Δ), bar anchorage and splices, deflection, torsion, seismic detailing. Forces use the uncracked stiffness.</p>
+    <p class="note">A design aid, not a substitute for review by a licensed engineer.</p>`;
+  return h;
+}
+function checkRow(c) {
+  const u = U(), unit = { force: u.force, moment: u.moment, area: [metric() ? 'mm²' : 'in²', metric() ? 1e-6 : INCH ** 2], small: u.small, strain: ['', 1], count: ['', 1] }[c.unit], f = v => isFinite(v) ? num(v / unit[1], 3) : '–';
+  const extra = c.why === 'axial' ? `<small>with ${show(Math.abs(c.N), u.force, 3)} ${c.N > 0 ? 'compression' : 'tension'}</small>` : c.key === 'V' ? `<small>concrete ${f(c.Vc)}, stirrups ${f(c.Vs)}</small>` : '';
+  const share = isFinite(c.ratio) ? `${num(c.ratio * 100, 3)} %` : '';
+  return `<div class="check${c.ok ? '' : ' no'}"><div><span>${c.name}</span><b>${c.ok ? 'OK' : 'Fails'}</b></div><div><span>${c.floor ? `${f(c.have)}${unit[0] && ' ' + unit[0]}, needs at least ${f(c.need)}` : `${f(c.need)} of ${f(c.have)} ${unit[0]}`}</span><span>${c.floor ? '' : share}</span></div>${extra}<i><em style="width:${Math.min(100, isFinite(c.ratio) ? c.ratio * 100 : 100)}%"></em></i></div>`;
+}
+/** Sizes a chart canvas for the screen and returns its context, or null while hidden. */
+function chart(el, h) {
+  const w = el.clientWidth, d = Math.min(devicePixelRatio || 1, 3), c = el.getContext('2d');
+  if (!w) return null;
+  el.width = w * d; el.height = h * d; c.scale(d, d); c.font = '500 13px "Hanken Grotesk",system-ui,sans-serif'; c.textBaseline = 'middle'; c.textAlign = 'center';
+  return { c, w };
+}
+function drawSection(el, rc, r) {
+  const H = 220, k0 = chart(el, H); if (!k0) return;
+  const { c, w } = k0, u = U().small, s = Math.min((w - 130) / rc.b, (H - 44) / rc.h), x0 = w / 2, y0 = H / 2 - 8, X = x => x0 + x * s, Y = y => y0 - y * s, tie = Concrete.bar(rc.tieBar).d * INCH;
+  c.fillStyle = col.grid5; c.strokeStyle = col.ink; c.lineWidth = 1.5; c.beginPath(); c.rect(X(-rc.b / 2), Y(rc.h / 2), rc.b * s, rc.h * s); c.fill(); c.stroke();
+  const in2 = rc.cover + tie / 2, bw = (rc.b - 2 * in2) * s, bh = (rc.h - 2 * in2) * s; c.strokeStyle = col.accent; c.lineWidth = Math.max(1.5, tie * s);
+  if (bw > 0 && bh > 0) { c.beginPath(); c.roundRect ? c.roundRect(X(-rc.b / 2 + in2), Y(rc.h / 2 - in2), bw, bh, Math.min(5, bw / 4)) : c.rect(X(-rc.b / 2 + in2), Y(rc.h / 2 - in2), bw, bh); for (let i = 1; i < rc.legs - 1; i++) { const x = X(-rc.b / 2 + in2) + bw * i / (rc.legs - 1); c.moveTo(x, Y(rc.h / 2 - in2)); c.lineTo(x, Y(rc.h / 2 - in2) + bh); } c.stroke(); }
+  for (const b of r.bars) { c.beginPath(); c.arc(X(b.x), Y(b.y), Math.max(2.5, b.d / 2 * s), 0, 7); c.fillStyle = col.ink; c.fill(); }
+  c.fillStyle = col.muted; c.fillText(show(rc.b, u, 3), x0, H - 12);
+  c.textAlign = 'right'; c.fillText(show(rc.h, u, 3), X(-rc.b / 2) - 8, y0);
+  c.textAlign = 'left'; c.fillStyle = col.ink; const right = X(rc.b / 2) + 8;
+  c.fillText(`${rc.topN} × #${rc.topBar}`, right, Y(rc.h / 2) + 12); c.fillText(`${rc.botN} × #${rc.botBar}`, right, Y(-rc.h / 2) - 12);
+  if (rc.sideN) c.fillText(`${2 * rc.sideN} × #${rc.sideBar}`, right, y0 - 10);
+  c.fillStyle = col.accent; c.fillText(`#${rc.tieBar} @ ${num(rc.s / u[1], 3)}`, right, y0 + (rc.sideN ? 10 : 0));
+}
+function interaction(el, { d, r }) {
+  const H = 230, k0 = chart(el, H); if (!k0) return;
+  const { c, w } = k0, fu = U().force, mu = U().moment, line = r.outline.map(p => ({ x: p.M / mu[1], y: p.N / fu[1] })), dots = (d?.pairs ?? []).map(p => ({ x: p.M / mu[1], y: p.N / fu[1] })), all = [...line, ...dots, { x: 0, y: 0 }];
+  const lo = k => Math.min(...all.map(p => p[k])), hi = k => Math.max(...all.map(p => p[k])), xa = Math.max(-lo('x'), hi('x')) * 1.08, y0 = lo('y') * 1.05, y1 = hi('y') * 1.08, X = x => 46 + (x + xa) / (2 * xa) * (w - 56), Y = y => H - 36 - (y - y0) / (y1 - y0) * (H - 46);
+  c.lineWidth = 1; c.fillStyle = col.muted; c.strokeStyle = col.grid5;
+  const sy = niceStep((y1 - y0) / 5), sx = niceStep(xa / 2);
+  c.textAlign = 'right'; for (let v = Math.ceil(y0 / sy) * sy; v <= y1; v += sy) { trace(c, [{ x: 46, y: Y(v) }, { x: w - 10, y: Y(v) }]); c.stroke(); c.fillText(num(v, 3), 42, Y(v)); }
+  c.textAlign = 'center'; for (let v = -Math.floor(xa / sx) * sx; v <= xa; v += sx) { trace(c, [{ x: X(v), y: Y(y0) }, { x: X(v), y: Y(y1) }]); c.stroke(); c.fillText(num(v, 3), X(v), H - 24); }
+  c.fillText(`M, ${mu[0]}`, X(0), H - 8); c.textAlign = 'left'; c.fillText(`N, ${fu[0]}`, 50, 9);
+  c.strokeStyle = col.muted; trace(c, [{ x: X(0), y: Y(y0) }, { x: X(0), y: Y(y1) }]); c.stroke(); trace(c, [{ x: 46, y: Y(0) }, { x: w - 10, y: Y(0) }]); c.stroke();
+  trace(c, [...line, line[0]].map(p => ({ x: X(p.x), y: Y(p.y) }))); c.strokeStyle = col.accent; c.lineWidth = 2; c.lineJoin = 'round'; c.stroke();
+  c.fillStyle = col.bad; for (const p of dots) { c.beginPath(); c.arc(X(p.x), Y(p.y), 3, 0, 7); c.fill(); }
+}
 const niceStep = v => { const e = 10 ** Math.floor(Math.log10(v)), m = v / e; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * e; };
 function curveChart(el) {
   const r = R.adv, w = el.clientWidth, h = 190, d = Math.min(devicePixelRatio || 1, 3), c = el.getContext('2d');
@@ -2079,6 +2369,7 @@ function renderKey() {
 let queued = false;
 function refresh() { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } }
 function paint() {
+  if (S.diagram === 'Influence' && !R.path) S.diagram = R.solution ? 'Moment' : 'Loads'; // its moving load is gone
   for (const b of $('rail').children) b.setAttribute('aria-pressed', b.dataset.tool === S.tool);
   $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
   $('table').hidden = !R.solution;
@@ -2215,7 +2506,7 @@ async function listCloud() {
 
 // ---------- Start ----------
 $('rail').innerHTML = Object.entries(TOOLS).map(([t, [icon]]) => `<button data-tool="${t}"><svg viewBox="0 0 24 24">${icon}</svg>${t}</button>`).join('');
-$('rail').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.tool = b.dataset.tool; draft = null; if (S.tool === 'Analysis') S.panel = true; refresh(); } });
+$('rail').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.tool = b.dataset.tool; draft = null; if (S.tool === 'Analysis' || S.tool === 'Concrete design') S.panel = true; refresh(); } });
 $('undo').onclick = () => step(undo, redo); $('redo').onclick = () => step(redo, undo);
 $('solve').onclick = () => S.solved ? clearResults() : solveNow();
 $('table').onclick = tableDialog; $('file').onclick = fileDialog; $('fit').onclick = fit;
