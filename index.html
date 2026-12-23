@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>FrameLab</title>
-<meta name="claude:search" content="A drawing tool for structural analysis of 2D beams, frames and trusses. A person draws members by touch, pencil or mouse, sets materials, sections, supports and loads, and sees reactions, axial, shear, moment and deflection diagrams. It also runs moving loads with envelopes and influence lines. It looks like a gridded drawing sheet with a tool rail and an inspector. Other names: frame analysis calculator, beam calculator, truss solver.">
+<meta name="claude:search" content="A drawing tool for structural analysis of 2D beams, frames and trusses. A person draws members by touch, pencil or mouse, sets materials, sections, supports and loads, and sees reactions, axial, shear, moment and deflection diagrams. It also runs nonlinear and pushover analysis, and moving loads with envelopes and influence lines. It looks like a gridded drawing sheet with a tool rail and an inspector. Other names: frame analysis calculator, beam calculator, truss solver.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -71,6 +71,9 @@ input[type=range]{accent-color:var(--accent);height:44px;width:100%}
 .item{border-bottom:1px solid var(--line);padding:8px 0}.item .row{border:0}
 .plot{padding:8px 0;border-bottom:1px solid var(--line);font-size:15px}.plot div{display:flex;justify-content:space-between}.plot b{font-weight:600;font-variant-numeric:tabular-nums}
 .plot canvas{width:100%;height:46px;display:block;margin:4px 0;touch-action:pan-y}.plot small{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+.plot canvas.cut{height:170px}.curve{width:100%;height:190px;display:block;touch-action:pan-y}.note.chart-y{margin-bottom:0}.note.chart-x{margin-top:0}
+.chip[aria-pressed=true]{background:var(--tint);color:var(--accent);font-weight:600}
+#key .ring{display:inline-block;width:12px;height:12px;border:3px solid var(--bad);border-radius:50%;margin-right:8px;vertical-align:-1px}
 .gov{width:100%;display:flex;text-align:left;justify-content:space-between;align-items:center;margin-top:6px;font-size:15px;min-height:52px}.gov small{display:block;font-size:13px;color:var(--muted);text-align:right}
 dialog{border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);padding:20px;width:min(760px,calc(100vw - 24px));max-height:calc(100% - 24px);overflow:auto}
 dialog.small{width:min(420px,calc(100vw - 24px))}
@@ -129,30 +132,49 @@ const Core = (() => {
 
   // ---------- Library ----------
   const materials = [
-    { name: 'Steel', E: 200e9, density: 7850 },
-    { name: 'Aluminum 6061', E: 68.9e9, density: 2700 },
-    { name: 'Concrete (4 ksi)', E: 24.9e9, density: 2400 },
+    { name: 'Steel', E: 200e9, density: 7850, fy: 345e6 },
+    { name: 'Aluminum 6061', E: 68.9e9, density: 2700, fy: 241e6 },
+    ...[3, 4, 5, 6, 8, 10].map(f => ({ name: `Concrete ${f} ksi`, E: 57000 * Math.sqrt(f * 1000) * 6894.757293, density: 2400 })), // ACI 318, normal weight
     { name: 'Douglas fir', E: 11.0e9, density: 510 },
   ];
-  const sections = [ // in², in⁴, in; strong axis
-    ['W8×31', 9.13, 110, 8.00], ['W10×33', 9.71, 171, 9.73], ['W10×49', 14.4, 272, 10.0], ['W12×26', 7.65, 204, 12.2],
-    ['W14×30', 8.85, 291, 13.8], ['W16×40', 11.8, 518, 16.0], ['W18×50', 14.7, 800, 18.0], ['W24×68', 20.1, 1830, 23.7],
-    ['W36×150', 44.2, 9040, 35.9], ['HSS4×4×1/4', 3.37, 7.80, 4.00], ['HSS6×6×1/4', 5.24, 28.6, 6.00],
-  ].map(([name, A, I, d]) => ({ name, A: A * INCH ** 2, I: I * INCH ** 4, depth: d * INCH }));
+  // A in², I in⁴, depth in, plastic modulus Z in³, then plate sizes in: width, flange, web. Strong axis.
+  const sections = [
+    ['W8×31', 9.13, 110, 8.00, 30.4, 8.00, 0.435, 0.285], ['W10×33', 9.71, 171, 9.73, 38.8, 7.96, 0.435, 0.290], ['W10×49', 14.4, 272, 10.0, 60.4, 10.0, 0.560, 0.340],
+    ['W12×26', 7.65, 204, 12.2, 37.2, 6.49, 0.380, 0.230], ['W14×30', 8.85, 291, 13.8, 47.3, 6.73, 0.385, 0.270], ['W16×40', 11.8, 518, 16.0, 73.0, 7.00, 0.505, 0.305],
+    ['W18×50', 14.7, 800, 18.0, 101, 7.50, 0.570, 0.355], ['W24×68', 20.1, 1830, 23.7, 177, 8.97, 0.585, 0.415], ['W36×150', 44.2, 9040, 35.9, 581, 12.0, 0.940, 0.625],
+    ['HSS4×4×1/4', 3.37, 7.80, 4.00, 4.69, 4.00, 0.233], ['HSS6×6×1/4', 5.24, 28.6, 6.00, 11.2, 6.00, 0.233],
+  ].map(([name, A, I, d, Z, b, tf, tw]) => ({ name, A: A * INCH ** 2, I: I * INCH ** 4, depth: d * INCH, Z: Z * INCH ** 3,
+    shape: { kind: tw ? 'I-shape' : 'Box', b: b * INCH, h: d * INCH, t: tf * INCH, ...(tw ? { tw: tw * INCH } : {}) } }));
   const section = name => clone(sections.find(s => s.name === name));
 
-  const shapes = {
-    Rectangle: (b, h) => ({ name: 'Rectangle', A: b * h, I: b * h ** 3 / 12, depth: h }),
-    Box: (b, h, t) => {
-      const bi = Math.max(0, b - 2 * t), hi = Math.max(0, h - 2 * t);
-      return { name: 'Box', A: b * h - bi * hi, I: (b * h ** 3 - bi * hi ** 3) / 12, depth: h };
-    },
-    'Round bar': (_, d) => ({ name: 'Round bar', A: Math.PI / 4 * d ** 2, I: Math.PI / 64 * d ** 4, depth: d }),
-    Pipe: (_, d, t) => {
-      const di = Math.max(0, d - 2 * t);
-      return { name: 'Pipe', A: Math.PI / 4 * (d ** 2 - di ** 2), I: Math.PI / 64 * (d ** 4 - di ** 4), depth: d };
-    },
-  };
+  /** Section from dimensions: outside width b, depth or diameter h, wall or flange t, web tw. */
+  const SHAPES = ['Rectangle', 'I-shape', 'Box', 'Round bar', 'Pipe'];
+  function shaped(kind, b, h, t, tw) {
+    const hi = Math.max(0, h - 2 * t), pi = Math.PI, make = (A, I, Z, s) => ({ name: kind, A, I, depth: h, Z, shape: { kind, h, ...s } });
+    if (kind === 'Rectangle') return make(b * h, b * h ** 3 / 12, b * h ** 2 / 4, { b });
+    if (kind === 'Round bar') return make(pi / 4 * h ** 2, pi / 64 * h ** 4, h ** 3 / 6, {});
+    if (kind === 'Pipe') return make(pi / 4 * (h ** 2 - hi ** 2), pi / 64 * (h ** 4 - hi ** 4), (h ** 3 - hi ** 3) / 6, { t });
+    const bi = kind === 'Box' ? Math.max(0, b - 2 * t) : b - tw;
+    return make(b * h - bi * hi, (b * h ** 3 - bi * hi ** 3) / 12, (b * h ** 2 - bi * hi ** 2) / 4, kind === 'Box' ? { b, t } : { b, t, tw });
+  }
+  const shapeOf = s => s.shape ?? sections.find(e => e.name === s.name)?.shape ?? null;
+  /** Material width at height y above the centroid, and the first moment Q of the area beyond it. */
+  function slice(s, y) {
+    const { kind, b, h, t, tw } = s, r = h / 2, a = Math.min(Math.abs(y), r), i = r - (t ?? 0), chord = R => a < R ? 2 * Math.sqrt(R * R - a * a) : 0, cap = R => a < R ? 2 / 3 * (R * R - a * a) ** 1.5 : 0;
+    if (kind === 'Rectangle') return { width: b, Q: b * (r * r - a * a) / 2 };
+    if (kind === 'Round bar') return { width: chord(r), Q: cap(r) };
+    if (kind === 'Pipe') return { width: chord(r) - chord(i), Q: cap(r) - cap(i) };
+    const web = kind === 'Box' ? 2 * t : tw;
+    return a > i ? { width: b, Q: b * (r * r - a * a) / 2 } : { width: web, Q: b * (r * r - i * i) / 2 + web * (i * i - a * a) / 2 };
+  }
+  /** Elastic stresses. Normal: N/A − M·y/I (tension positive). Shear: V·Q/(I·width), null when the shape is unknown. */
+  const normalStress = (s, N, M, y) => N / s.A - M * y / s.I;
+  function shearStress(s, V, y) { const p = shapeOf(s); if (!p) return null; const { width, Q } = slice(p, y); return width > 1e-9 * p.h ? V * Q / (s.I * width) : 0; }
+
+  /** Plastic modulus: stored, else from the library, else estimated from I and depth with a shape factor of 1.12. */
+  const plasticModulus = s => s.Z ?? sections.find(e => e.name === s.name)?.Z ?? 1.12 * 2 * s.I / s.depth;
+  /** Yield stress, or null when the material has none here (it then stays elastic). */
+  const yieldStress = m => m.fy ?? materials.find(e => e.name === m.name)?.fy ?? null;
   const trains = [
     { name: 'Single load', axles: [[50e3, 0]] },
     { name: 'HL-93 truck (14 ft rear)', axles: [[8 * KIP, 0], [32 * KIP, 14 * FT], [32 * KIP, 28 * FT]] },
@@ -256,6 +278,22 @@ const Core = (() => {
     }
   }
 
+  function readShape(raw) { // every stated size must be a positive number
+    const out = { kind: raw.kind };
+    for (const k of { Rectangle: ['b', 'h'], 'I-shape': ['b', 'h', 't', 'tw'], Box: ['b', 'h', 't'], 'Round bar': ['h'], Pipe: ['h', 't'] }[raw.kind]) { if (!(raw[k] > 0 && isFinite(raw[k]))) throw new Error('bad shape'); out[k] = raw[k]; }
+    return out;
+  }
+  /** Settings for the nonlinear and pushover analyses. Kept with the model. */
+  const defaultAnalysis = () => ({
+    type: 'linear', large: true, plastic: true, hardening: 0.01, factor: 1, pattern: 'triangular', drift: 0.04, track: 0, // track: node plotted, 0 = automatic
+  });
+  const CHOICES = { type: ['linear', 'nonlinear', 'pushover'], pattern: ['triangular', 'uniform', 'loads'] };
+  function readAnalysis(raw) {
+    const a = defaultAnalysis();
+    for (const k of Object.keys(a)) if (typeof raw[k] === typeof a[k] && (typeof a[k] !== 'number' || (isFinite(raw[k]) && raw[k] >= 0)) && (!CHOICES[k] || CHOICES[k].includes(raw[k]))) a[k] = raw[k];
+    return a;
+  }
+
   /** Rebuilds a model from untrusted JSON, or throws. */
   function readModel(raw) {
     const num = v => { if (typeof v !== 'number' || !isFinite(v)) throw new Error('bad number'); return v; };
@@ -269,8 +307,8 @@ const Core = (() => {
     }));
     m.members = raw.members.map(q => ({
       id: id(q.id), i: id(q.i), j: id(q.j), kind: q.kind === 'truss' ? 'truss' : 'frame',
-      material: { name: str(q.material.name), E: num(q.material.E), density: num(q.material.density) },
-      section: { name: str(q.section.name), A: num(q.section.A), I: num(q.section.I), depth: num(q.section.depth) },
+      material: { name: str(q.material.name), E: num(q.material.E), density: num(q.material.density), ...(q.material.fy > 0 ? { fy: num(q.material.fy) } : {}) },
+      section: { name: str(q.section.name), A: num(q.section.A), I: num(q.section.I), depth: num(q.section.depth), ...(q.section.Z > 0 ? { Z: num(q.section.Z) } : {}), ...(SHAPES.includes(q.section.shape?.kind) ? { shape: readShape(q.section.shape) } : {}) },
       hingeI: !!q.hingeI, hingeJ: !!q.hingeJ,
       distributed: q.distributed.map(d => distributed(dir(d.direction), num(d.w1), num(d.w2))),
       points: q.points.map(p => point(dir(p.direction), num(p.p), num(p.at))),
@@ -279,6 +317,7 @@ const Core = (() => {
     if (new Set(ids).size !== ids.length || m.members.some(q => !node(m, q.i) || !node(m, q.j) || q.i === q.j)) throw new Error('bad links');
     m.includeSelfWeight = !!raw.includeSelfWeight;
     m.nextID = Math.max(0, ...ids) + 1;
+    if (raw.analysis) m.analysis = readAnalysis(raw.analysis);
     const t = raw.moving;
     if (t) {
       m.moving = { name: str(t.name), axles: t.axles.map(a => axle(num(a.P), Math.max(0, num(a.offset)))), impact: num(t.impact), bothWays: !!t.bothWays, anchor: id(t.anchor) };
@@ -347,9 +386,34 @@ const Core = (() => {
   const toLocal = (e, v) => [e.c * v[0] + e.s * v[1], -e.s * v[0] + e.c * v[1], v[2], e.c * v[3] + e.s * v[4], -e.s * v[3] + e.c * v[4], v[5]];
   const toGlobal = (e, v) => [e.c * v[0] - e.s * v[1], e.s * v[0] + e.c * v[1], v[2], e.c * v[3] - e.s * v[4], e.s * v[3] + e.c * v[4], v[5]];
 
+  /** What the drawings and tables need from any member result. */
+  class Result {
+    value(quantity, x, after) {
+      switch (quantity) {
+        case 'axial': return this.axial(x, after);
+        case 'shear': return this.shear(x, after);
+        case 'moment': return this.moment(x);
+        case 'deflection': return this.transverse(x);
+      }
+    }
+    range(quantity) {
+      let min = { value: Infinity, x: 0 }, max = { value: -Infinity, x: 0 };
+      for (const { x, after } of this.stations()) {
+        const value = this.value(quantity, x, after);
+        if (value < min.value) min = { value, x };
+        if (value > max.value) max = { value, x };
+      }
+      return { min, max };
+    }
+    peakStress(sec) {
+      return Math.max(...this.stations().map(({ x, after }) => Math.abs(this.axial(x, after)) / sec.A + Math.abs(this.moment(x)) * sec.depth / 2 / sec.I));
+    }
+  }
+
   /** Exact internal actions. N tension positive, M sagging positive, V = dM/dx; x runs from end i. */
-  class MemberResult {
+  class MemberResult extends Result {
     constructor(e, dl, f) {
+      super();
       Object.assign(this, { length: e.L, EA: e.EA, EI: e.EI, loads: e.loads, endForces: f, fx1: f[0], fy1: f[1], m1: f[2], u1: dl[0], v1: dl[1] });
       this.slope = (dl[4] - dl[1] - this.doubleIntegral(e.L) / e.EI) / e.L;
     }
@@ -384,14 +448,6 @@ const Core = (() => {
       for (const p of q.points) if (p.a < x) s += p.px * (x - p.a);
       return this.u1 - s / this.EA;
     }
-    value(quantity, x, after) {
-      switch (quantity) {
-        case 'axial': return this.axial(x, after);
-        case 'shear': return this.shear(x, after);
-        case 'moment': return this.moment(x);
-        case 'deflection': return this.transverse(x);
-      }
-    }
     /** Positions covering every jump and turning point. Point loads appear twice, before and after. */
     stations(n = 40) {
       if (this._st) return this._st;
@@ -411,18 +467,6 @@ const Core = (() => {
         if (x === 0 || (x < L && jumps.has(x))) out.push({ x, after: true });
       }
       return this._st = out;
-    }
-    range(quantity) {
-      let min = { value: Infinity, x: 0 }, max = { value: -Infinity, x: 0 };
-      for (const { x, after } of this.stations()) {
-        const value = this.value(quantity, x, after);
-        if (value < min.value) min = { value, x };
-        if (value > max.value) max = { value, x };
-      }
-      return { min, max };
-    }
-    peakStress(sec) {
-      return Math.max(...this.stations().map(({ x, after }) => Math.abs(this.axial(x, after)) / sec.A + Math.abs(this.moment(x)) * sec.depth / 2 / sec.I));
     }
   }
 
@@ -681,13 +725,406 @@ const Core = (() => {
   const line = (m, ids, w) => ids.forEach(id => member(m, id).distributed.push(distributed('globalY', w)));
   const hold = (m, id, ...s) => { node(m, id).support = support(...s); };
 
-  return { GRAVITY, KIP, FT, INCH, QUANTITIES, INTERVALS, clone, materials, sections, section, shapes, trains, train, axle, support, isFree, distributed, point,
+  return { GRAVITY, KIP, FT, INCH, QUANTITIES, INTERVALS, clone, materials, sections, section, SHAPES, shaped, shapeOf, slice, normalStress, shearStress, trains, train, axle, support, isFree, distributed, point,
     newModel, readModel, node, member, nodeLabel, memberLabel, memberLength, addNode, addMember, deleteNode, deleteMember, normalize,
-    System, SolveError, solve, loadPath, locate, trainLength, trainLoads, solveTrain, envelopeSteps, envelope, influenceLine, examples };
+    System, SolveError, Result, solve, plasticModulus, yieldStress, defaultAnalysis, loadPath, locate, trainLength, trainLoads, solveTrain, envelopeSteps, envelope, influenceLine, examples };
 })();
 </script>
 <script>
-// FrameLab web interface. Model and analysis live in core.js.
+// FrameLab nonlinear static and pushover analysis. No DOM.
+// Members are divided into corotational beam elements with optional plastic hinges.
+const Advanced = (() => {
+  const C = Core, G = C.GRAVITY, SolveError = C.SolveError;
+
+  // ---------- Symmetric skyline matrix, LDLᵀ ----------
+  class Skyline {
+    constructor(top) {
+      this.n = top.length; this.top = top; this.ptr = new Int32Array(this.n + 1);
+      for (let j = 0; j < this.n; j++) this.ptr[j + 1] = this.ptr[j] + j - top[j] + 1;
+      this.a = new Float64Array(this.ptr[this.n]);
+    }
+    add(i, j, v) { if (i > j) [i, j] = [j, i]; this.a[this.ptr[j] + i - this.top[j]] += v; }
+    copy() { const m = Object.create(Skyline.prototype); Object.assign(m, this); m.a = this.a.slice(); return m; }
+    /** this += s·m, both with the same profile. */
+    plus(m, s) { for (let k = 0; k < this.a.length; k++) this.a[k] += s * m.a[k]; return this; }
+    times(x) {
+      const y = new Float64Array(this.n);
+      for (let j = 0; j < this.n; j++) for (let i = this.top[j], p = this.ptr[j]; i <= j; i++, p++) { const v = this.a[p]; y[i] += v * x[j]; if (i !== j) y[j] += v * x[i]; }
+      return y;
+    }
+    /** Factorizes in place. `negative` counts negative pivots; `singular` is the first vanishing one, or -1. */
+    factor() {
+      const { n, a, ptr, top } = this;
+      this.negative = 0; this.singular = -1;
+      for (let j = 0; j < n; j++) {
+        const pj = ptr[j] - top[j], d0 = Math.abs(a[pj + j]);
+        for (let i = top[j] + 1; i < j; i++) {
+          const pi = ptr[i] - top[i];
+          let s = 0;
+          for (let k = Math.max(top[i], top[j]); k < i; k++) s += a[pi + k] * a[pj + k];
+          a[pj + i] -= s;
+        }
+        let d = a[pj + j];
+        for (let i = top[j]; i < j; i++) { const g = a[pj + i], l = g / a[ptr[i + 1] - 1]; d -= l * g; a[pj + i] = l; }
+        if (!(Math.abs(d) > 1e-13 * d0) || !isFinite(d)) { if (this.singular < 0) this.singular = j; d = 1e-13 * (d0 || 1); }
+        if (d < 0) this.negative++;
+        a[pj + j] = d;
+      }
+      return this;
+    }
+    solve(b) {
+      const { n, a, ptr, top } = this, x = Float64Array.from(b);
+      for (let j = 0; j < n; j++) { const p = ptr[j] - top[j]; let s = x[j]; for (let i = top[j]; i < j; i++) s -= a[p + i] * x[i]; x[j] = s; }
+      for (let j = 0; j < n; j++) x[j] /= a[ptr[j + 1] - 1];
+      for (let j = n - 1; j >= 0; j--) { const p = ptr[j] - top[j], v = x[j]; for (let i = top[j]; i < j; i++) x[i] -= a[p + i] * v; }
+      return x;
+    }
+  }
+
+  // ---------- Mesh ----------
+  class Mesh {
+    constructor(model, { divisions = model.members.length > 60 ? 4 : 8, hardening = 0.01 } = {}) {
+      new C.System(model); // the same checks and messages as the linear analysis
+      this.model = model;
+      const nodes = this.nodes = model.nodes.map(n => ({ x: n.x, y: n.y, id: n.id, fix: [n.support.ux, n.support.uy, n.support.rz], set: [n.support.dx, n.support.dy, n.support.dr], load: [n.fx, n.fy, n.mz], rigid: false }));
+      const index = new Map(model.nodes.map((n, k) => [n.id, k])), els = this.elements = [];
+      for (const q of model.members) {
+        const ia = index.get(q.i), ib = index.get(q.j), A = nodes[ia], B = nodes[ib], L = Math.hypot(B.x - A.x, B.y - A.y), c = (B.x - A.x) / L, s = (B.y - A.y) / L;
+        const bar = q.kind === 'truss' && !q.points.length, { E, density } = q.material, S = q.section, fy = C.yieldStress(q.material), weight = density * S.A * G;
+        const cuts = [0, ...new Set(q.points.map(p => p.at).filter(t => t > 1e-6 && t < 1 - 1e-6)), 1].sort((a, b) => a - b), at = [0];
+        for (let k = 1; k < cuts.length; k++) { const m = bar ? 1 : Math.max(1, Math.round((cuts[k] - cuts[k - 1]) * divisions)); for (let r = 1; r <= m; r++) at.push(cuts[k - 1] + (cuts[k] - cuts[k - 1]) * r / m); }
+        const chain = at.map((t, k) => k === 0 ? ia : k === at.length - 1 ? ib : nodes.push({ x: A.x + t * (B.x - A.x), y: A.y + t * (B.y - A.y), fix: [false, false, false], set: [0, 0, 0], load: [0, 0, 0], rigid: true }) - 1);
+        for (const p of q.points) {
+          let k = 0; for (let r = 1; r < at.length; r++) if (Math.abs(at[r] - p.at) < Math.abs(at[k] - p.at)) k = r;
+          const n = nodes[chain[k]], d = p.direction === 'globalX' ? [1, 0] : p.direction === 'globalY' ? [0, 1] : [-s, c];
+          n.load[0] += p.p * d[0]; n.load[1] += p.p * d[1];
+        }
+        const w = t => { // load per length in global axes
+          let x = 0, y = 0;
+          for (const d of q.distributed) { const v = d.w1 + (d.w2 - d.w1) * t; if (d.direction === 'globalX') x += v; else if (d.direction === 'globalY') y += v; else { x -= s * v; y += c * v; } }
+          if (model.includeSelfWeight) y -= weight;
+          return [x, y];
+        };
+        const last = at.length - 2, relI = q.kind === 'truss' || q.hingeI, relJ = q.kind === 'truss' || q.hingeJ;
+        for (let k = 0; k <= last; k++) {
+          const l = (at[k + 1] - at[k]) * L, a = chain[k], b = chain[k + 1], w1 = w(at[k]), w2 = w(at[k + 1]), n1 = nodes[a], n2 = nodes[b];
+          const lx = [w1[0] * c + w1[1] * s, w2[0] * c + w2[1] * s], ly = [-w1[0] * s + w1[1] * c, -w2[0] * s + w2[1] * c];
+          // Simple-span end forces go to the nodes; fixed-end moments stay in the element.
+          for (const d of [0, 1]) { n1.load[d] += l * (2 * w1[d] + w2[d]) / 6; n2.load[d] += l * (w1[d] + 2 * w2[d]) / 6; }
+          const r1 = bar || (k === 0 && relI), r2 = bar || (k === last && relJ);
+          if (!r1) n1.rigid = true;
+          if (!r2) n2.rigid = true;
+          els.push({ member: q.id, a, b, L: l, b0: Math.atan2(s, c), c, s, EA: E * S.A, EI: E * S.I, bar, r1, r2, x0: at[k] * L, lx, ly,
+            m1: bar ? 0 : -l * l * (3 * ly[0] + 2 * ly[1]) / 60, m2: bar ? 0 : l * l * (2 * ly[0] + 3 * ly[1]) / 60,
+            // One hinge per location: interior points belong to the element on their left.
+            y1: !r1 && k === 0 && fy, y2: !r2 && fy, Mp: fy ? fy * C.plasticModulus(S) : Infinity, Ny: fy ? fy * S.A : Infinity,
+            H: hardening / (1 - hardening) * 6 * E * S.I / L, Ha: hardening / (1 - hardening) * E * S.A / l });
+        }
+      }
+      this.spans = new Map(model.members.map(q => [q.id, []]));
+      els.forEach((e, k) => this.spans.get(e.member).push(k));
+      this.lengths = new Map(model.members.map(q => [q.id, C.memberLength(model, q)]));
+      this.number();
+    }
+    number() { // reverse Cuthill–McKee keeps the matrix profile short
+      const { nodes, elements } = this, near = nodes.map(() => []), order = [], seen = new Set();
+      for (const e of elements) { near[e.a].push(e.b); near[e.b].push(e.a); }
+      for (const root of nodes.map((_, k) => k).sort((a, b) => near[a].length - near[b].length)) {
+        if (seen.has(root) || !near[root].length) continue;
+        seen.add(root); const queue = [root];
+        for (let h = 0; h < queue.length; h++) { order.push(queue[h]); for (const m of [...near[queue[h]]].sort((a, b) => near[a].length - near[b].length)) if (!seen.has(m)) { seen.add(m); queue.push(m); } }
+      }
+      const eq = this.eq = new Int32Array(nodes.length * 3).fill(-1);
+      let n = 0;
+      for (const k of order.reverse()) for (let d = 0; d < 3; d++) if (!nodes[k].fix[d] && (d < 2 || nodes[k].rigid)) eq[3 * k + d] = n++;
+      this.n = n; this.top = Int32Array.from({ length: n }, (_, k) => k); this.ndof = nodes.length * 3;
+      for (const e of elements) {
+        e.dofs = [3 * e.a, 3 * e.a + 1, 3 * e.a + 2, 3 * e.b, 3 * e.b + 1, 3 * e.b + 2]; e.eqs = e.dofs.map(d => eq[d]);
+        const lo = Math.min(...e.eqs.filter(v => v >= 0));
+        for (const v of e.eqs) if (v >= 0) this.top[v] = Math.min(this.top[v], lo);
+      }
+    }
+    vector(f) { const v = new Float64Array(this.ndof); this.nodes.forEach((n, k) => { for (let d = 0; d < 3; d++) v[3 * k + d] = f(n, d, k); }); return v; }
+  }
+
+  // ---------- Engine: internal forces, tangent stiffness, equilibrium ----------
+  class Engine {
+    constructor(mesh, { large = true, plastic = true } = {}) {
+      this.mesh = mesh; this.large = large; this.plastic = plastic;
+      this.u = new Float64Array(mesh.ndof);
+      this.p = new Float64Array(3 * mesh.elements.length); // plastic stretch and end rotations, committed
+      this.pn = this.p.slice(); this.N0 = new Float64Array(mesh.elements.length); this.q = new Float64Array(3 * mesh.elements.length); // N, M1, M2
+      this.loads = mesh.vector((n, d) => n.load[d]); // drawn loads
+      this.push = null; // extra load pattern
+      this.set = mesh.vector((n, d) => n.fix[d] ? n.set[d] : 0);
+      this.lengthScale = mesh.elements.reduce((s, e) => s + e.L, 0) / mesh.elements.length;
+    }
+    /** Internal forces F at `u` with member loads times `g`; also K and dF/dg when asked. */
+    form(g, wantK = true) {
+      const { mesh, u, p, pn, q } = this, F = new Float64Array(mesh.ndof), dF = new Float64Array(mesh.ndof), K = wantK ? new Skyline(mesh.top) : null;
+      mesh.elements.forEach((e, n) => {
+        const d = e.dofs, dx = u[d[3]] - u[d[0]], dy = u[d[4]] - u[d[1]];
+        let c = e.c, s = e.s, L = e.L, stretch, turn;
+        if (this.large) {
+          const X = e.L * e.c + dx, Y = e.L * e.s + dy;
+          L = Math.hypot(X, Y); c = X / L; s = Y / L;
+          stretch = (2 * e.L * (e.c * dx + e.s * dy) + dx * dx + dy * dy) / (L + e.L);
+          turn = Math.atan2(e.c * s - e.s * c, e.c * c + e.s * s);
+          const mean = (u[d[2]] + u[d[5]]) / 2; // keep turns beyond half a circle
+          if (!e.bar) turn += 2 * Math.PI * Math.round((mean - turn) / (2 * Math.PI));
+        } else { stretch = c * dx + s * dy; turn = (c * dy - s * dx) / L; }
+        const ka = e.EA / e.L;
+        let N = ka * (stretch - p[3 * n]), kt = ka, ep = p[3 * n];
+        if (this.plastic && isFinite(e.Ny)) {
+          const x = N - e.Ha * ep, f = Math.abs(x) - e.Ny;
+          if (f > 0) { const dp = Math.sign(x) * f / (ka + e.Ha); N -= ka * dp; ep += dp; kt = ka * e.Ha / (ka + e.Ha); }
+        }
+        pn[3 * n] = ep;
+        let M1 = 0, M2 = 0, k11 = 0, k12 = 0, k22 = 0, g1 = 0, g2 = 0;
+        if (!e.bar) {
+          const n0 = this.large ? this.N0[n] * e.L / 30 : 0, a = 4 * e.EI / e.L + 4 * n0, b = 2 * e.EI / e.L - n0, t1 = u[d[2]] - turn, t2 = u[d[5]] - turn, p1 = p[3 * n + 1], p2 = p[3 * n + 2];
+          const T1 = a * (t1 - p1) + b * (t2 - p2) + g * e.m1, T2 = b * (t1 - p1) + a * (t2 - p2) + g * e.m2;
+          const Mp = this.plastic ? e.Mp * Math.max(0.02, Math.min(1, 1.18 * (1 - Math.abs(N) / e.Ny))) : Infinity; // axial force lowers the plastic moment
+          const y1 = this.plastic && e.y1, y2 = this.plastic && e.y2, H1 = e.r1 ? 0 : e.H, H2 = e.r2 ? 0 : e.H, x1 = T1 - H1 * p1, x2 = T2 - H2 * p2;
+          let on1 = e.r1, on2 = e.r2, s1 = 0, s2 = 0, d1 = 0, d2 = 0;
+          M1 = T1; M2 = T2;
+          for (let r = 0; r < 6; r++) {
+            // Plastic rotations that bring every active end back to its limit (zero for a released end).
+            const b1 = x1 - s1 * (e.r1 ? 0 : Mp), b2 = x2 - s2 * (e.r2 ? 0 : Mp);
+            if (on1 && on2) { const D = (a + H1) * (a + H2) - b * b; d1 = ((a + H2) * b1 - b * b2) / D; d2 = ((a + H1) * b2 - b * b1) / D; } else { d1 = on1 ? b1 / (a + H1) : 0; d2 = on2 ? b2 / (a + H2) : 0; }
+            M1 = T1 - a * d1 - b * d2; M2 = T2 - b * d1 - a * d2;
+            if (on1 && !e.r1 && d1 * s1 < 0) { on1 = false; s1 = 0; continue; }
+            if (on2 && !e.r2 && d2 * s2 < 0) { on2 = false; s2 = 0; continue; }
+            const v1 = M1 - H1 * p1, v2 = M2 - H2 * p2, f1 = y1 && !on1 ? Math.abs(v1) / Mp - 1 : 0, f2 = y2 && !on2 ? Math.abs(v2) / Mp - 1 : 0;
+            if (f1 <= 1e-10 && f2 <= 1e-10) break;
+            if (f1 >= f2) { on1 = true; s1 = Math.sign(v1); } else { on2 = true; s2 = Math.sign(v2); }
+          }
+          pn[3 * n + 1] = p1 + d1; pn[3 * n + 2] = p2 + d2;
+          // Tangent of the condensed 2×2 flexural stiffness, and the effect of member loads through it.
+          k11 = a; k12 = b; k22 = a; g1 = e.m1; g2 = e.m2;
+          if (on1 && on2) {
+            const A = a + H1, B = a + H2, D = A * B - b * b, i11 = B / D, i12 = -b / D, i22 = A / D;
+            const r11 = a * i11 + b * i12, r12 = a * i12 + b * i22, r21 = b * i11 + a * i12, r22 = b * i12 + a * i22;
+            k11 = a - (r11 * a + r12 * b); k12 = b - (r11 * b + r12 * a); k22 = a - (r21 * b + r22 * a);
+            [g1, g2] = [g1 - r11 * g1 - r12 * g2, g2 - r21 * g1 - r22 * g2];
+          } else if (on1) { const i = 1 / (a + H1); k11 = a - a * a * i; k12 = b - a * b * i; k22 = a - b * b * i;[g1, g2] = [g1 - a * i * g1, g2 - b * i * g1]; }
+          else if (on2) { const i = 1 / (a + H2); k11 = a - b * b * i; k12 = b - a * b * i; k22 = a - a * a * i;[g1, g2] = [g1 - b * i * g2, g2 - a * i * g2]; }
+        }
+        q[3 * n] = N; q[3 * n + 1] = M1; q[3 * n + 2] = M2;
+        const V = (M1 + M2) / L, B0 = [-c, -s, 0, c, s, 0], B1 = [-s / L, c / L, 1, s / L, -c / L, 0], B2 = [-s / L, c / L, 0, s / L, -c / L, 1];
+        const f = [-c * N - s * V, -s * N + c * V, M1, c * N + s * V, s * N - c * V, M2];
+        for (let i = 0; i < 6; i++) { F[d[i]] += f[i]; dF[d[i]] += B1[i] * g1 + B2[i] * g2; }
+        if (!K) return;
+        const z = [s, -c, 0, -s, c, 0], n1 = this.large ? N / L : 0, n2 = this.large ? V / L : 0;
+        for (let i = 0; i < 6; i++) {
+          const I = e.eqs[i];
+          if (I < 0) continue;
+          for (let j = i; j < 6; j++) {
+            const J = e.eqs[j];
+            if (J < 0) continue;
+            K.add(I, J, kt * B0[i] * B0[j] + k11 * B1[i] * B1[j] + k12 * (B1[i] * B2[j] + B2[i] * B1[j]) + k22 * B2[i] * B2[j] + n1 * z[i] * z[j] + n2 * (B0[i] * z[j] + z[i] * B0[j]));
+          }
+        }
+      });
+      return { F, dF, K };
+    }
+    /** Out-of-balance force relative to the forces in play. Moments are compared as forces over an element length. */
+    imbalance(R, F, P) {
+      let r = 0, f = 1e-9;
+      const { eq, ndof } = this.mesh, l = this.lengthScale;
+      for (let d = 0; d < ndof; d++) { const s = d % 3 === 2 ? 1 / l : 1; f = Math.max(f, Math.abs(F[d]) * s, Math.abs(P[d]) * s); if (eq[d] >= 0) r = Math.max(r, Math.abs(R[eq[d]]) * s); }
+      return r / f;
+    }
+    applied(g, h) { const { loads, push } = this, P = new Float64Array(loads.length); for (let d = 0; d < P.length; d++) P[d] = g * loads[d] + (push ? h * push[d] : 0); return P; }
+    residual(P, F) { const { eq, n, ndof } = this.mesh, R = new Float64Array(n); for (let d = 0; d < ndof; d++) if (eq[d] >= 0) R[eq[d]] = P[d] - F[d]; return R; }
+    move(x) { const { eq, ndof } = this.mesh; for (let d = 0; d < ndof; d++) if (eq[d] >= 0) this.u[d] += x[eq[d]]; }
+    settle(f) { const { nodes } = this.mesh; nodes.forEach((n, k) => { for (let d = 0; d < 3; d++) if (n.fix[d]) this.u[3 * k + d] = f * this.set[3 * k + d]; }); }
+    commit() { this.p.set(this.pn); for (let k = 0; k < this.N0.length; k++) this.N0[k] = this.q[3 * k]; } // axial force stiffens or softens bending in the next step
+    save() { return { u: this.u.slice(), p: this.p.slice(), N0: this.N0.slice() }; }
+    restore(s) { this.u.set(s.u); this.p.set(s.p); this.N0.set(s.N0); }
+    /** Newton iterations at fixed loads. Returns false when no equilibrium is found. */
+    equilibrate(g, h = 0) {
+      const P = this.applied(g, h);
+      for (let k = 0; k < 30; k++) {
+        const { F, K } = this.form(g), R = this.residual(P, F);
+        if (R.some(v => !isFinite(v))) return false;
+        if (this.imbalance(R, F, P) < 1e-8) { this.factored = K.factor(); this.commit(); return true; }
+        K.factor();
+        if (K.singular >= 0) return false;
+        this.move(K.solve(R));
+      }
+      return false;
+    }
+    /** Moves one displacement to `target` and finds the load that holds it there. `scale` picks which load varies. */
+    drive(control, target, state, scale) {
+      const { eq } = this.mesh, c = eq[control];
+      let { g, h } = state;
+      for (let k = 0; k < 40; k++) {
+        const P = this.applied(g, h), { F, dF, K } = this.form(g), R = this.residual(P, F), gap = target - this.u[control];
+        if (R.some(v => !isFinite(v))) return null;
+        if (k && Math.abs(gap) < 1e-9 * Math.max(1e-6, Math.abs(target)) && this.imbalance(R, F, P) < 1e-7) { this.commit(); return { g, h }; }
+        K.factor();
+        const ref = scale === 'g' ? this.residual(this.loads, dF) : this.residual(this.push, new Float64Array(this.mesh.ndof)), a = K.solve(ref), b = K.solve(R);
+        if (!(Math.abs(a[c]) > 0)) return null;
+        const step = (gap - b[c]) / a[c];
+        for (let i = 0; i < b.length; i++) b[i] += step * a[i];
+        this.move(b);
+        if (scale === 'g') g += step; else h += step;
+      }
+      return null;
+    }
+    frame(g, h, extra = {}) { return { u: this.u.slice(), q: this.q.slice(), p: this.pn.slice(), g, h, ...extra }; }
+  }
+
+  // ---------- Results in the same form as the linear analysis ----------
+  class Sampled extends C.Result {
+    constructor(mesh, id, f) {
+      super();
+      this.length = mesh.lengths.get(id);
+      this.pieces = mesh.spans.get(id).map(n => {
+        const e = mesh.elements[n], [N, M1, M2] = f.q.subarray(3 * n, 3 * n + 3), L = e.L, u = e.dofs.map(d => f.u[d]), g = f.g;
+        const loc = (x, y) => [e.c * x + e.s * y, -e.s * x + e.c * y], [a1, v1] = loc(u[0], u[1]), [a2, v2] = loc(u[3], u[4]), chord = (v2 - v1) / L;
+        const x = e.lx.map(v => v * g), y = e.ly.map(v => v * g);
+        // Bending slope at each end excludes any hinge rotation there.
+        const r1 = e.bar ? chord : u[2] - f.p[3 * n + 1], r2 = e.bar ? chord : u[5] - f.p[3 * n + 2];
+        return { x0: e.x0, L, N0: N + L * (2 * x[0] + x[1]) / 6, x, y, M0: -M1, V0: (M1 + M2) / L - L * (2 * y[0] + y[1]) / 6, a1, a2, v1, v2, r1, r2 };
+      });
+      this.endForces = this.pieces.flatMap(p => [p.N0, p.V0, p.M0]);
+    }
+    at(x, after) { const { pieces } = this; let k = 0; while (k < pieces.length - 1 && (after ? x >= pieces[k + 1].x0 - 1e-9 : x > pieces[k + 1].x0 + 1e-9)) k++; return [pieces[k], Math.min(Math.max(x - pieces[k].x0, 0), pieces[k].L)]; }
+    axial(x, after = false) { const [p, s] = this.at(x, after); return p.N0 - p.x[0] * s - (p.x[1] - p.x[0]) / p.L * s * s / 2; }
+    shear(x, after = false) { const [p, s] = this.at(x, after); return p.V0 + p.y[0] * s + (p.y[1] - p.y[0]) / p.L * s * s / 2; }
+    moment(x) { const [p, s] = this.at(x, false); return p.M0 + p.V0 * s + p.y[0] * s * s / 2 + (p.y[1] - p.y[0]) / p.L * s ** 3 / 6; }
+    transverse(x) { const [p, s] = this.at(x, false), t = s / p.L; return (1 - 3 * t * t + 2 * t ** 3) * p.v1 + p.L * (t - 2 * t * t + t ** 3) * p.r1 + (3 * t * t - 2 * t ** 3) * p.v2 + p.L * (t ** 3 - t * t) * p.r2; }
+    along(x) { const [p, s] = this.at(x, false); return p.a1 + (p.a2 - p.a1) * s / p.L; }
+    stations() {
+      if (this._st) return this._st;
+      const out = [], n = this.pieces.length > 1 ? 4 : 24;
+      for (const p of this.pieces) for (let k = 0; k <= n; k++) {
+        const x = Math.min(p.x0 + p.L * k / n, this.length);
+        out.push({ x, after: k === 0 });
+        const a = p.V0 + p.y[0] * p.L * k / n, b = p.V0 + p.y[0] * p.L * (k + 1) / n;
+        if (k < n && a * b < 0) out.push({ x: x + p.L / n * a / (a - b), after: false }); // moment peak
+      }
+      return this._st = out;
+    }
+  }
+  /** Displacements, reactions and member results of one stored step. */
+  function solutionAt(mesh, f) {
+    const out = { displacements: new Map(), reactions: new Map(), members: new Map(), hinges: hingesAt(mesh, f) }, F = new Float64Array(mesh.ndof);
+    mesh.elements.forEach((e, n) => {
+      const [N, M1, M2] = f.q.subarray(3 * n, 3 * n + 3), d = e.dofs;
+      const X = e.L * e.c + (f.large ? f.u[d[3]] - f.u[d[0]] : 0), Y = e.L * e.s + (f.large ? f.u[d[4]] - f.u[d[1]] : 0), L = Math.hypot(X, Y), c = X / L, s = Y / L, V = (M1 + M2) / L;
+      [-c * N - s * V, -s * N + c * V, M1, c * N + s * V, s * N - c * V, M2].forEach((v, i) => { F[d[i]] += v; });
+    });
+    mesh.model.nodes.forEach((n, k) => {
+      out.displacements.set(n.id, { x: f.u[3 * k], y: f.u[3 * k + 1], r: f.u[3 * k + 2] });
+      const s = n.support, r = d => mesh.nodes[k].fix[d] ? F[3 * k + d] - f.g * mesh.nodes[k].load[d] : 0;
+      if (!C.isFree(s)) out.reactions.set(n.id, { fx: r(0), fy: r(1), mz: r(2) });
+    });
+    for (const q of mesh.model.members) out.members.set(q.id, new Sampled(mesh, q.id, f));
+    return out;
+  }
+  /** Places that have yielded by a step: {member, at (0–1), rotation} or {member, at, stretch}. */
+  function hingesAt(mesh, f) {
+    const out = [];
+    mesh.elements.forEach((e, n) => {
+      const L = mesh.lengths.get(e.member), put = (x, rotation) => out.push({ member: e.member, at: x / L, rotation });
+      if (e.y1 && Math.abs(f.p[3 * n + 1]) > 1e-9) put(e.x0, f.p[3 * n + 1]);
+      if (e.y2 && Math.abs(f.p[3 * n + 2]) > 1e-9) put(e.x0 + e.L, f.p[3 * n + 2]);
+      if (Math.abs(f.p[3 * n]) > 1e-9 * e.L && !out.some(h => h.member === e.member && h.stretch)) out.push({ member: e.member, at: 0.5, stretch: f.p[3 * n] });
+    });
+    return out;
+  }
+  const hingeKey = h => `${h.member}/${h.stretch ? 'N' : h.at.toFixed(4)}`;
+  const falls = () => new SolveError('The structure cannot carry its own fixed loads, so this analysis cannot start.');
+  function start(model, a, gravity) {
+    const mesh = new Mesh(model, a), engine = new Engine(mesh, a);
+    if (gravity && !ramp(engine, 1)) throw falls();
+    if (!gravity && !engine.equilibrate(0)) throw falls();
+    if (engine.factored.negative) throw new SolveError('The structure buckles under its fixed loads, so this analysis cannot start.');
+    return { mesh, engine };
+  }
+  function ramp(engine, target) { // fixed loads, in smaller steps if needed
+    for (const n of [1, 4, 20]) {
+      const s = engine.save(); let ok = true;
+      for (let k = 1; k <= n && ok; k++) { engine.settle(k / n); ok = engine.equilibrate(target * k / n); }
+      if (ok) return true;
+      engine.restore(s);
+    }
+    return false;
+  }
+  const peakMove = (mesh, u) => { let best = 0, m = -1; mesh.nodes.forEach((_, k) => { for (const d of [0, 1]) if (Math.abs(u[3 * k + d]) > m) { m = Math.abs(u[3 * k + d]); best = 3 * k + d; } }); return best; };
+
+  const extent = m => { const xs = m.nodes.map(n => n.x), ys = m.nodes.map(n => n.y); return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)); };
+
+  // ---------- Nonlinear static ----------
+  const tracker = (mesh, large) => { // notes the first time each hinge appears
+    const seen = new Set(), events = [];
+    return { events, see(f, at) { f.large = large; for (const h of hingesAt(mesh, f)) if (!seen.has(hingeKey(h))) { seen.add(hingeKey(h)); events.push({ ...h, step: at }); } return f; } };
+  };
+  function controlOf(mesh, a, fallback) { // the displacement plotted and, for pushover, driven
+    const k = mesh.model.nodes.findIndex(n => n.id === a.track), axis = a.type === 'pushover' && a.pattern === 'loads' ? fallback % 3 : a.type === 'nonlinear' ? fallback % 3 : 0;
+    return k >= 0 && mesh.eq[3 * k + axis] >= 0 ? 3 * k + axis : fallback;
+  }
+  const linearShape = engine => { const e = new Engine(engine.mesh, { large: false, plastic: false }); e.push = engine.push; e.equilibrate(engine.push ? 0 : 1, 1); return e.u; };
+
+  function* runNonlinear(model, a) {
+    const mesh = new Mesh(model, a), engine = new Engine(mesh, a), track = tracker(mesh, a.large), control = controlOf(mesh, a, peakMove(mesh, linearShape(engine)));
+    const steps = 40, target = a.factor, frames = [], curve = [], keep = g => { frames.push(track.see(engine.frame(g, 0), frames.length)); curve.push([engine.u[control], g]); };
+    engine.equilibrate(0); keep(0);
+    let g = 0, size = target / steps, buckled = null;
+    while (g < target * (1 - 1e-9)) {
+      const s = engine.save(), next = Math.min(target, g + size);
+      engine.settle(next / target);
+      if (engine.equilibrate(next) && !(Math.max(...engine.u.map(Math.abs)) > 3 * extent(model))) {
+        if (engine.factored.negative && buckled == null) buckled = next;
+        g = next; keep(g);
+        if (buckled != null) break; // beyond this the balance is unstable
+      } else { engine.restore(s); size /= 2; if (size < target / steps / 200) break; }
+      yield g / target;
+    }
+    const reached = buckled == null && g >= target * (1 - 1e-9);
+    return { type: 'nonlinear', mesh, frames, curve, control, events: track.events, reached, limit: reached ? null : buckled ?? g, target };
+  }
+
+  // ---------- Pushover ----------
+  function* runPushover(model, a) {
+    const own = a.pattern === 'loads', { mesh, engine } = start(model, a, !own), ys = model.nodes.map(n => n.y), base = Math.min(...ys), height = Math.max(...ys) - base;
+    if (!own) {
+      if (!(height > 0)) throw new SolveError('A sideways push needs a structure with some height. Choose “Scale the drawn loads” instead.');
+      const shape = mesh.vector((n, d) => d === 0 && n.id != null && !n.fix[0] && n.y > base ? (a.pattern === 'uniform' ? 1 : n.y - base) : 0);
+      const sum = shape.reduce((s, v) => s + v, 0);
+      if (!(Math.abs(sum) > 0)) throw new SolveError('There is no free node to push sideways.');
+      engine.push = shape.map(v => v / sum); // so the load factor is the base shear
+    } else if (!engine.loads.some(v => v)) throw new SolveError('Draw some loads to scale first.');
+    const shape = linearShape(engine), top = model.nodes.reduce((b, n, k) => n.y > model.nodes[b].y + 1e-9 && mesh.eq[3 * k] >= 0 ? k : b, 0);
+    const control = controlOf(mesh, a, !own && mesh.eq[3 * top] >= 0 ? 3 * top : peakMove(mesh, shape)), sign = Math.sign(shape[control]) || 1;
+    const track = tracker(mesh, a.large), frames = [], curve = [], scale = own ? 'g' : 'h', u0 = engine.u[control], goal = a.drift * (own ? extent(model) : height), steps = 120;
+    let state = { g: own ? 0 : 1, h: 0 }, done = 0, size = goal / steps, stopped = null;
+    const keep = () => { frames.push(track.see(engine.frame(state.g, state.h), frames.length)); curve.push([engine.u[control] - u0, state[scale]]); };
+    keep();
+    while (done < goal * (1 - 1e-9)) {
+      const s = engine.save(), next = Math.min(goal, done + size), got = engine.drive(control, u0 + sign * next, state, scale);
+      if (!got) { engine.restore(s); size /= 2; if (size < goal / steps / 500) { stopped = 'No further equilibrium was found.'; break; } continue; }
+      if (got[scale] < 0) { stopped = 'The structure has lost all its strength.'; break; }
+      done = next; state = got; size = Math.min(goal / steps, size * 1.5); keep();
+      yield done / goal;
+    }
+    const peak = curve.reduce((b, c, k) => c[1] > curve[b][1] ? k : b, 0);
+    return { type: 'pushover', mesh, frames, curve, control, events: track.events, peak, stopped, own, height };
+  }
+
+  const RUN = { nonlinear: runNonlinear, pushover: runPushover };
+  /** Yields progress from 0 to 1, then returns the result. */
+  const steps = (model, a) => RUN[a.type](model, a);
+  function run(model, a) { const g = steps(model, { ...C.defaultAnalysis(), ...a }); for (;;) { const r = g.next(); if (r.done) return r.value; } }
+
+  return { Skyline, Mesh, Engine, solutionAt, hingesAt, steps, run };
+})();
+</script>
+<script>
+// FrameLab web interface. The model and linear analysis live in core.js, nonlinear analysis in advanced.js.
 {
 const C = Core, $ = id => document.getElementById(id), root = document.documentElement;
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -696,10 +1133,10 @@ const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
 // ---------- Units (display only; the model is SI) ----------
 const { KIP, FT, INCH } = C, ksi = KIP / INCH ** 2;
 const UNITS = {
-  'Metric (kN, m)': { length: ['m', 1], force: ['kN', 1e3], moment: ['kN·m', 1e3], line: ['kN/m', 1e3], modulus: ['GPa', 1e9], stress: ['MPa', 1e6], area: ['cm²', 1e-4], inertia: ['cm⁴', 1e-8], small: ['mm', 1e-3], density: ['kg/m³', 1], grids: [0.1, 0.25, 0.5, 1, 2], grid: 0.5 },
-  'US (kip, ft)': { length: ['ft', FT], force: ['kip', KIP], moment: ['kip·ft', KIP * FT], line: ['kip/ft', KIP / FT], modulus: ['ksi', ksi], stress: ['ksi', ksi], area: ['in²', INCH ** 2], inertia: ['in⁴', INCH ** 4], small: ['in', INCH], density: ['lb/ft³', 16.01846337], grids: [0.5, 1, 2, 5].map(v => v * FT), grid: FT },
+  'Metric (kN, m)': { length: ['m', 1], force: ['kN', 1e3], moment: ['kN·m', 1e3], line: ['kN/m', 1e3], modulus: ['GPa', 1e9], stress: ['MPa', 1e6], area: ['cm²', 1e-4], inertia: ['cm⁴', 1e-8], small: ['mm', 1e-3], modulusZ: ['cm³', 1e-6], density: ['kg/m³', 1], grids: [0.1, 0.25, 0.5, 1, 2], grid: 0.5 },
+  'US (kip, ft)': { length: ['ft', FT], force: ['kip', KIP], moment: ['kip·ft', KIP * FT], line: ['kip/ft', KIP / FT], modulus: ['ksi', ksi], stress: ['ksi', ksi], area: ['in²', INCH ** 2], inertia: ['in⁴', INCH ** 4], small: ['in', INCH], modulusZ: ['in³', INCH ** 3], density: ['lb/ft³', 16.01846337], grids: [0.5, 1, 2, 5].map(v => v * FT), grid: FT },
 };
-const ANGLE = ['mrad', 1e-3], PERCENT = ['%', 0.01];
+const ANGLE = ['mrad', 1e-3], PERCENT = ['%', 0.01], TIMES = ['×', 1];
 const U = () => UNITS[S.units];
 function num(v, digits = 4) {
   const a = Math.abs(v);
@@ -723,6 +1160,7 @@ const TOOLS = {
   'Line load': ['<path d="M4 5h16M5 5v10m-2-2 2 2 2-2M12 5v10m-2-2 2 2 2-2M19 5v10m-2-2 2 2 2-2M3 19h18"/>', 'Tap a member to load its full length.'],
   'Moving load': ['<path d="M3 6h11v10H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/>', 'Tap a member to run the load over it.'],
   Erase: ['<path d="m14 4 6 6-9 9H7l-4-4zM9 9l6 6"/>', 'Tap a node or member to remove it.'],
+  Analysis: ['<path d="M4 4v16h16"/><path d="M4 20C6 10 9 7 20 6.500"/>', 'Choose the type of analysis in the panel.'],
 };
 const SUPPORTS = { Pinned: [1, 1], 'Roller (free x)': [0, 1], 'Roller (free y)': [1, 0], Fixed: [1, 1, 1], Free: [] };
 const HEADINGS = { Down: ['globalY', -1], Up: ['globalY', 1], Left: ['globalX', -1], Right: ['globalX', 1] };
@@ -733,16 +1171,17 @@ const S = {
   tool: 'Select', sel: null, station: 0.5,
   material: C.clone(C.materials[0]), frameSection: C.section('W12×26'), trussSection: C.section('HSS4×4×1/4'),
   support: 'Pinned', heading: 'Down', force: 10e3, moment: 10e3, line: 5e3, train: 0,
-  solved: false, diagram: 'Loads', size: 1, tensionSide: false, reactions: true,
+  solved: false, diagram: 'Loads', size: 1, tensionSide: false, reactions: true, shapeOn: false, step: 0,
   place: { s: 0, reversed: false }, envelopeView: false, infQuantity: 'moment', infReaction: 'fy', playing: false,
   view: { scale: 70, x: 160, y: 480 }, panel: true,
 };
-const R = { system: null, solution: null, error: null, path: null, envelope: null, influence: null }; // derived
+const R = { system: null, solution: null, error: null, path: null, envelope: null, influence: null, adv: null, progress: null }; // derived
 let undo = [], redo = [], lastKey = null, draft = null, dragging = null, size = { w: 0, h: 0 }, envToken = 0;
 
 const node = id => C.node(S.model, id), member = id => C.member(S.model, id);
 const nl = id => C.nodeLabel(S.model, id), ml = id => C.memberLabel(S.model, id);
 const run = () => (R.path?.length ?? 0) + (S.model.moving ? C.trainLength(S.model.moving) : 0);
+const settings = () => S.model.analysis ?? C.defaultAnalysis(), advanced = () => settings().type !== 'linear';
 const envelopeOn = () => S.envelopeView && R.envelope && DIAGRAMS[S.diagram];
 
 /** Applies an undoable change. Consecutive edits with one key (typing, a drag) are one undo step. */
@@ -762,30 +1201,67 @@ function step(from, to) {
 function changed() {
   if (S.sel && !(S.sel.kind === 'node' ? node(S.sel.id) : member(S.sel.id))) S.sel = null;
   updatePath();
-  if (S.solved) analyze();
+  if (S.solved) advanced() ? rerun() : analyze();
   save(); refresh();
 }
 const editNode = (id, key, f) => edit(key && `n${id}${key}`, m => { const n = C.node(m, id); if (n) f(n); });
 const editMember = (id, key, f) => edit(key && `m${id}${key}`, m => { const q = C.member(m, id); if (q) f(q, m); });
+const editAnalysis = (key, f) => edit(key && `a${key}`, m => { m.analysis ??= C.defaultAnalysis(); f(m.analysis); });
 const editTrain = (key, f) => edit(key && `t${key}`, m => { if (m.moving) f(m.moving); });
-function load(m) { S.sel = null; edit(null, n => { for (const k of Object.keys(n)) delete n[k]; Object.assign(n, C.clone(m)); }); S.place = { s: run() / 2, reversed: false }; solvePosition(); fit(); refresh(); }
+function load(m) { S.sel = null; edit(null, n => { for (const k of Object.keys(n)) delete n[k]; Object.assign(n, C.clone(m)); if (!n.analysis && S.model.analysis) n.analysis = C.clone(S.model.analysis); }); S.place = { s: run() / 2, reversed: false }; solvePosition(); fit(); refresh(); }
 function remove(s) { edit(null, m => s.kind === 'node' ? C.deleteNode(m, s.id) : C.deleteMember(m, s.id)); }
 
 // ---------- Analysis ----------
 function solveNow() {
+  if (advanced()) { S.solved = true; return runAdvanced(); }
   S.solved = true; analyze();
   if (!R.error && S.diagram === 'Loads') S.diagram = S.model.members.some(q => q.kind === 'frame') ? 'Moment' : 'Axial';
   updateInfluence(); save(); refresh();
 }
 function clearResults() {
   pause(); envToken++; S.solved = false; S.diagram = 'Loads'; S.envelopeView = false;
-  Object.assign(R, { system: null, solution: null, error: null, envelope: null, influence: null });
+  Object.assign(R, { system: null, solution: null, error: null, envelope: null, influence: null, adv: null, progress: null });
   save(); refresh();
 }
 function fail(e) { R.solution = null; R.error = { text: e instanceof C.SolveError ? e.message : 'This structure could not be solved.', node: e.node, member: e.member }; if (!(e instanceof C.SolveError)) console.error(e); }
+/** Runs the nonlinear or pushover analysis in slices, so the page stays responsive. */
+function runAdvanced(keepStep = false) {
+  const token = ++envToken, was = keepStep && R.adv ? S.step / Math.max(1, R.adv.frames.length - 1) : null;
+  pause(); S.envelopeView = false;
+  Object.assign(R, { system: null, solution: null, error: null, envelope: null, influence: null, adv: null, progress: 0 });
+  const fallen = e => { R.progress = null; fail(e); refresh(); };
+  let steps;
+  const work = () => {
+    if (token !== envToken) return;
+    const end = performance.now() + 14;
+    try {
+      steps ??= Advanced.steps(C.clone(S.model), settings());
+      while (performance.now() < end) {
+        const r = steps.next();
+        if (!r.done) { R.progress = r.value; continue; }
+        R.adv = r.value; R.progress = null;
+        if (S.diagram === 'Loads' || S.diagram === 'Influence') S.diagram = S.model.members.some(q => q.kind === 'frame') ? 'Moment' : 'Axial';
+        setStep(was == null ? R.adv.peak ?? R.adv.frames.length - 1 : Math.round(was * (R.adv.frames.length - 1))); save();
+        return;
+      }
+    } catch (e) { return fallen(e); }
+    refresh(); setTimeout(work);
+  };
+  setTimeout(work); refresh();
+}
+let rerunTimer;
+function rerun() { // after an edit; the old results no longer match the drawing
+  const old = R.adv; envToken++; Object.assign(R, { solution: null, error: null, adv: null, progress: 0 });
+  clearTimeout(rerunTimer); rerunTimer = setTimeout(() => { if (S.solved && advanced()) { R.adv = old; runAdvanced(true); } }, 160);
+}
+function setStep(k) {
+  if (!R.adv) return;
+  S.step = clamp(Math.round(k), 0, R.adv.frames.length - 1);
+  R.solution = Advanced.solutionAt(R.adv.mesh, R.adv.frames[S.step]); refresh();
+}
 function analyze() {
   const token = ++envToken;
-  R.error = null;
+  R.error = R.adv = R.progress = null;
   try { R.system = new C.System(S.model); } catch (e) { pause(); R.system = R.envelope = R.influence = null; fail(e); return; }
   solvePosition(); updateInfluence();
   if (!R.path) { R.envelope = null; S.envelopeView = false; return; }
@@ -801,7 +1277,7 @@ function analyze() {
   setTimeout(work, 120);
 }
 function updatePath() {
-  R.path = S.model.moving ? C.loadPath(S.model, S.model.moving.anchor) : null;
+  R.path = S.model.moving && !advanced() ? C.loadPath(S.model, S.model.moving.anchor) : null;
   if (!R.path) pause();
   S.place.s = clamp(S.place.s, 0, run());
 }
@@ -825,9 +1301,13 @@ function select(sel) {
 function setStation(t) { S.station = clamp(t, 0, 1); updateInfluence(); refresh(); }
 function setPlace(p) { Object.assign(S.place, p); solvePosition(); refresh(); }
 
-let last = 0;
+let last = 0, playAt = 0;
 function pause() { S.playing = false; }
 function play() {
+  if (R.adv) {
+    S.playing = true; last = performance.now(); playAt = S.step >= R.adv.frames.length - 1 ? 0 : S.step;
+    requestAnimationFrame(tick); return refresh();
+  }
   if (!R.path) return;
   if (!S.solved) solveNow();
   if (R.error) return;
@@ -837,6 +1317,11 @@ function play() {
 }
 function tick(now) {
   if (!S.playing) return;
+  if (R.adv) {
+    const n = R.adv.frames.length - 1; playAt += Math.min(now - last, 100) / 5000 * n; last = now;
+    if (playAt >= n) { S.playing = false; return setStep(n); }
+    setStep(playAt); return requestAnimationFrame(tick);
+  }
   const s = S.place.s + Math.min(now - last, 100) / 8000 * run(); // one crossing takes 8 s
   last = now; setPlace({ s: s > run() ? 0 : s });
   requestAnimationFrame(tick);
@@ -1067,7 +1552,8 @@ function draw() {
   if (inf) drawInfluence();
   for (const e of S.model.members) drawMember(e, bent);
   for (const n of S.model.nodes) drawSupport(n);
-  if (bent) drawDeflection(s);
+  if (bent || (s && S.shapeOn && !env && !inf)) drawDeflection(s, !bent);
+  if (s?.hinges) drawHinges(s, bent);
   if (!s || S.diagram === 'Loads') { S.model.members.forEach(drawMemberLoads); S.model.nodes.forEach(drawNodeLoads); }
   S.model.nodes.forEach(drawNode);
   if (!env && !inf) { drawAxles(); if (s && S.reactions) drawReactions(s); }
@@ -1195,17 +1681,32 @@ function drawDiagram(s, d) {
     else { tag(max.value, max.x); tag(min.value, min.x); tag(r.value(d, 0, true), 0); tag(r.value(d, r.length, false), r.length); }
   }
 }
-function drawDeflection(s) {
+/** Yielded places: a ring where a hinge has formed, a bar end-to-end for yielded truss members. */
+function drawHinges(s, bent) {
+  for (const h of s.hinges) {
+    const q = member(h.member), [a, b] = ends(q);
+    if (h.stretch) { stroke([lerp(a, b, 0.2), lerp(a, b, 0.8)], col.bad, 9, 0.45); continue; }
+    const { t } = axes(a, b), L = Math.hypot(b.x - a.x, b.y - a.y), inset = Math.min(9, L / 4) * (h.at < 0.01 ? 1 : h.at > 0.99 ? -1 : 0);
+    const move = bent ? bentShift(s, q, h.at) : { x: 0, y: 0 }, p = off(lerp(a, b, h.at), t, inset);
+    dot({ x: p.x + move.x, y: p.y + move.y }, 6.5, { f: col.bg, s: col.bad, w: 3.5 });
+  }
+}
+let bentScale = 0; // pixels per metre of movement in the last deflected shape
+function bentShift(s, q, at) { const r = s.members.get(q.id), a = node(q.i), b = node(q.j), c = (b.x - a.x) / r.length, e = (b.y - a.y) / r.length, u = r.along(at * r.length), v = r.transverse(at * r.length); return { x: (u * c - v * e) * bentScale, y: -(u * e + v * c) * bentScale }; }
+function drawDeflection(s, overlay = false) {
   const shapes = S.model.members.map(q => {
     const r = s.members.get(q.id), a = node(q.i), b = node(q.j), c = (b.x - a.x) / r.length, e = (b.y - a.y) / r.length;
     return { q, pts: Array.from({ length: 41 }, (_, k) => { const x = r.length * k / 40, u = r.along(x), v = r.transverse(x), dx = u * c - v * e, dy = u * e + v * c; return { t: k / 40, dx, dy, d: Math.hypot(dx, dy) }; }) };
   });
   const peak = Math.max(0, ...shapes.flatMap(e => e.pts.map(p => p.d)));
   if (!peak) return;
-  const k = 45 * S.size / peak;
+  // Every step of one analysis shares a scale, so movement grows as the load does.
+  const most = R.adv ? R.adv.most ??= Math.max(...R.adv.frames.map(f => { let m = 0; for (let d = 0; d < f.u.length; d += 3) m = Math.max(m, Math.hypot(f.u[d], f.u[d + 1])); return m; })) : peak;
+  const k = bentScale = (R.adv ? 70 : 45) * S.size / most;
   for (const { q, pts } of shapes) {
     const [a, b] = ends(q), put = p => { const o = lerp(a, b, p.t); return { x: o.x + p.dx * k, y: o.y - p.dy * k }; };
-    stroke(pts.map(put), col.accent, q.kind === 'frame' ? 4 : 2.5);
+    stroke(pts.map(put), col.accent, overlay ? 2.5 : q.kind === 'frame' ? 4 : 2.5);
+    if (overlay) { if (pts.some(p => p.d === peak)) { const top = pts.find(p => p.d === peak); label('moves ' + show(peak, U().small, 3), { x: put(top).x, y: put(top).y - 14 }, 1e9, col.accent); } continue; }
     const top = pts.reduce((u, v) => v.d > u.d ? v : u);
     if (top.d > 0.02 * peak) { const u = { x: top.dx / top.d, y: -top.dy / top.d }; label(show(top.d, U().small, 3), off(put(top), u, 14 + Math.abs(u.x) * 20), top.d / peak); }
   }
@@ -1304,19 +1805,24 @@ class Panel {
       change: el => { const v = el.value; el.value = ''; set(v); refresh(); },
       update: el => { el.options[0].textContent = get(); if (document.activeElement !== el) el.value = ''; },
     });
-    return `<select id="${this.el.id}-${k}" data-k="${k}" aria-label="${esc(name)}"><option value="" hidden></option>${[...list, ...extra].map(o => `<option>${esc(o)}</option>`).join('')}</select>`;
+    return `<select id="${this.el.id}-${k}" data-k="${k}" aria-label="${esc(name)}"><option value="" hidden></option>${[...list, ...extra].map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}">${esc(t)}</option>`; }).join('')}</select>`;
   }
 }
 const side = new Panel($('side')), opts = new Panel($('opts')), bar2 = new Panel($('play')), dlg = new Panel($('dlg')), keyBox = new Panel($('key'));
-const names = list => list.map(e => e.name), CUSTOM = 'From dimensions…';
-const materialMenu = (p, get, set) => p.preset('Material', names(C.materials), () => get().name, v => set(C.clone(C.materials.find(m => m.name === v))));
-const sectionMenu = (p, get, set) => p.preset('Section', names(C.sections), () => get().name, v => v === CUSTOM ? shapeDialog(set) : set(C.section(v)), [CUSTOM]);
+const names = list => list.map(e => e.name), CUSTOM = 'Custom…';
+const materialLabels = () => C.materials.map(m => [m.name, `${m.name}  (E = ${show(m.E, U().modulus)})`]);
+/** `other` returns the paired material or section, because the Custom dialog edits both. */
+const materialMenu = (p, get, set, other, truss) => p.preset('Material', materialLabels(), () => get().name, v => v === CUSTOM ? customDialog(get(), other[0](), truss, (m, s) => { set(m); other[1](s); }) : set(C.clone(C.materials.find(m => m.name === v))), [CUSTOM]);
+const sectionMenu = (p, get, set, other, truss) => p.preset('Section', names(C.sections), () => get().name, v => v === CUSTOM ? customDialog(other[0](), get(), truss, (m, s) => { set(s); other[1](m); }) : set(C.section(v)), [CUSTOM]);
 
 function renderOptions() {
-  const t = S.tool, picker = R.solution && (t === 'Select' || (t === 'Moving load' && R.path));
+  const t = S.tool, picker = R.solution && (t === 'Select' || t === 'Analysis' || (t === 'Moving load' && R.path));
   opts.render([t, !!picker, !!R.path, S.units].join(), p => {
     let h = '';
-    if (t === 'Beam / Frame' || t === 'Truss') h = materialMenu(p, () => S.material, v => { S.material = v; }) + (t === 'Truss' ? sectionMenu(p, () => S.trussSection, v => { S.trussSection = v; }) : sectionMenu(p, () => S.frameSection, v => { S.frameSection = v; }));
+    if (t === 'Beam / Frame' || t === 'Truss') {
+      const truss = t === 'Truss', k = truss ? 'trussSection' : 'frameSection', mat = [() => S.material, v => { S.material = v; }], sec = [() => S[k], v => { S[k] = v; }];
+      h = materialMenu(p, ...mat, sec, truss) + p.num('E', U().modulus, () => S.material.E, v => { if (v > 0) S.material = { ...S.material, E: v, name: 'Custom' }; }) + sectionMenu(p, ...sec, mat, truss);
+    }
     if (t === 'Support') h = p.seg('Support type', Object.keys(SUPPORTS), () => S.support, v => { S.support = v; });
     if (t === 'Point load') h = p.num('Force', U().force, () => S.force, v => { S.force = v; });
     if (t === 'Line load') h = p.num('Load', U().line, () => S.line, v => { S.line = v; });
@@ -1326,22 +1832,28 @@ function renderOptions() {
       S.train = C.trains.findIndex(e => e.name === v);
       editTrain(null, m => { const n = C.train(S.train, m.anchor); m.name = n.name; m.axles = n.axles; });
     });
-    if (picker) h += p.seg('Diagram', Object.keys(DIAGRAMS).filter(d => d !== 'Influence' || R.path), () => S.diagram, v => { S.diagram = v; updateInfluence(); save(); });
+    if (picker) h += p.seg('Diagram', Object.keys(DIAGRAMS).filter(d => d !== 'Influence' || R.path), () => S.diagram, v => { S.diagram = v; updateInfluence(); save(); }) + `<button data-k="${p.add({ click: () => { S.shapeOn = !S.shapeOn; save(); refresh(); }, update: el => { el.setAttribute('aria-pressed', S.shapeOn); el.disabled = S.diagram === 'Deflection' || S.diagram === 'Influence' || !!envelopeOn(); } })}" class="chip">Show deflected shape</button>`;
     else h += `<span class="note">${TOOLS[t][1]}</span>`;
     return h;
   });
 }
+const playIcon = el => { const d = S.playing ? 'M8 5v14M16 5v14' : 'M7 4v16l13-8z'; if (el.dataset.d !== d) { el.dataset.d = d; el.innerHTML = `<svg viewBox="0 0 24 24"><path d="${d}"/></svg>`; } };
+const loadWord = () => { const a = R.adv, [, f] = a.curve[S.step]; return a.type === 'pushover' && !a.own ? 'Push ' + show(f, U().force, 3) : `Load ×${num(f, 3)}`; };
 function renderPlay() {
-  $('play').hidden = !(S.solved && R.path);
+  $('play').hidden = !(S.solved && (R.path || R.adv));
+  if (R.adv) return bar2.render('steps', p => `<button class="icon" aria-label="Play or pause" data-k="${p.add({ click: () => { S.playing ? pause() : play(); refresh(); }, update: playIcon })}"></button>`
+    + `<input type="range" min="0" step="1" aria-label="Load step" data-k="${p.add({ input: el => { pause(); setStep(+el.value); }, update: el => { el.max = R.adv.frames.length - 1; el.value = S.step; } })}">`
+    + `<output style="width:120px;text-align:right" data-k="${p.add({ update: el => { el.textContent = loadWord(); } })}"></output>`);
   bar2.render('play', p => p.seg('View', [[false, 'Position'], [true, 'Envelope']], () => S.envelopeView, v => { S.envelopeView = v; if (v) { pause(); if (!DIAGRAMS[S.diagram]) S.diagram = S.model.members.some(q => q.kind === 'frame') ? 'Moment' : 'Axial'; } })
-    + `<button class="icon" aria-label="Play or pause" data-k="${p.add({ click: () => { S.playing ? pause() : play(); refresh(); }, update: el => { el.disabled = S.envelopeView; const d = S.playing ? 'M8 5v14M16 5v14' : 'M7 4v16l13-8z'; if (el.dataset.d !== d) { el.dataset.d = d; el.innerHTML = `<svg viewBox="0 0 24 24"><path d="${d}"/></svg>`; } } })}"></button>`
+    + `<button class="icon" aria-label="Play or pause" data-k="${p.add({ click: () => { S.playing ? pause() : play(); refresh(); }, update: el => { el.disabled = S.envelopeView; playIcon(el); } })}"></button>`
     + `<input type="range" min="0" max="1" step="0.0005" aria-label="Train position" data-k="${p.add({ input: el => { pause(); setPlace({ s: el.value * run() }); }, update: el => { el.disabled = S.envelopeView; if (!(document.activeElement === el && !S.playing)) el.value = S.place.s / (run() || 1); } })}">`
     + `<output style="width:72px;text-align:right" data-k="${p.add({ update: el => { el.textContent = show(S.place.s, U().length, 3); } })}"></output>`
     + `<button class="icon" aria-label="Reverse direction" data-k="${p.add({ click: () => setPlace({ reversed: !S.place.reversed }), update: el => { el.disabled = S.envelopeView; } })}"><svg viewBox="0 0 24 24"><path d="M4 8h15m-4-4 4 4-4 4M20 16H5m4-4-4 4 4 4"/></svg></button>`);
 }
 
 function renderSide() {
-  const sel = S.sel, solved = !!R.solution, base = [S.units, solved, S.tool === 'Moving load'];
+  const sel = S.sel, solved = !!R.solution, base = [S.units, solved, S.tool === 'Moving load', !!R.adv];
+  if (S.tool === 'Analysis') { const a = settings(); return side.render(['analysis', S.units, a.type, a.plastic, a.pattern, S.solved, !!R.adv, R.progress != null, !!S.model.moving, S.model.nodes.map(n => n.id), R.adv?.events.length, elasticNames()].join(), analysisForm); }
   if (S.tool === 'Moving load') { const t = S.model.moving; return side.render([...base, t?.axles.map(a => a.id), !!R.path, !!R.envelope].join(), movingForm); }
   if (sel?.kind === 'node') { const s = node(sel.id).support; return side.render([...base, 'n', sel.id, nl(sel.id), s.ux, s.uy, s.rz].join(), p => nodeForm(p, sel.id)); }
   if (sel) { const q = member(sel.id); return side.render([...base, 'm', sel.id, ml(sel.id), nl(q.i), nl(q.j), q.kind, ...q.distributed.map(d => d.id), ...q.points.map(d => d.id)].join(), p => memberForm(p, sel.id)); }
@@ -1379,14 +1891,20 @@ const tidy = v => Math.abs(v) < 1e-9 * biggest() ? 0 : v; // round-off reads as 
 const directions = [['globalY', 'Vertical'], ['globalX', 'Horizontal'], ['localY', '⟂ Member']];
 function memberForm(p, id) {
   const q = () => member(id), e0 = q(), u = U(), len = () => C.memberLength(S.model, q());
-  const prop = (name, group, k, unit) => p.num(name, unit, () => q()[group][k], v => editMember(id, k, e => { e[group][k] = v; e[group].name = 'Custom'; }));
+  const prop = (name, group, k, unit) => p.num(name, unit, () => k === 'Z' ? C.plasticModulus(q().section) : k === 'fy' ? C.yieldStress(q().material) ?? 0 : q()[group][k], v => editMember(id, k, e => { 
+    const g = e[group];
+    if (group === 'material') { const fy = C.yieldStress(g); if (fy) g.fy = fy; } else { const Z = C.plasticModulus(g); delete g.shape; if (k === 'A') g.Z = Z; else if (k !== 'Z') delete g.Z; } // Z is re-estimated from a new I or depth
+    if (k === 'fy' && !(v > 0)) delete g.fy; else g[k] = v;
+    g.name = 'Custom';
+  }));
+  const mat = [() => q().material, v => editMember(id, null, e => { e.material = v; })], sec = [() => q().section, v => editMember(id, null, e => { e.section = v; })];
   const list = (kind, k, body) => { const item = e => e[kind].find(d => d.id === k); return `<div class="item">${p.seg('Direction', directions, () => item(q()).direction, v => editMember(id, null, e => { item(e).direction = v; }))}${body(item)}${p.button('Remove', () => editMember(id, null, e => { e[kind] = e[kind].filter(d => d.id !== k); }), 'full del')}</div>`; };
   return `<h2>Member ${ml(id)}</h2>${p.row('Type', p.select('Type', [['frame', 'Beam / Frame'], ['truss', 'Truss']], () => q().kind, v => editMember(id, null, e => { e.kind = v; })))}
     ${p.out('Length', () => show(len(), u.length))}
     ${e0.kind === 'frame' ? p.toggle(`Hinge at ${nl(e0.i)}`, () => q().hingeI, v => editMember(id, null, e => { e.hingeI = v; })) + p.toggle(`Hinge at ${nl(e0.j)}`, () => q().hingeJ, v => editMember(id, null, e => { e.hingeJ = v; })) : ''}
     ${R.solution ? memberResults(p, id) : ''}
-    <h2>Material</h2>${p.row('Preset', materialMenu(p, () => q().material, v => editMember(id, null, e => { e.material = v; })))}${prop('E', 'material', 'E', u.modulus)}${prop('Density', 'material', 'density', u.density)}
-    <h2>Section</h2>${p.row('Preset', sectionMenu(p, () => q().section, v => editMember(id, null, e => { e.section = v; })))}${prop('A', 'section', 'A', u.area)}${prop('I', 'section', 'I', u.inertia)}${prop('Depth', 'section', 'depth', u.small)}
+    <h2>Material</h2>${p.row('Preset', materialMenu(p, ...mat, sec, e0.kind === 'truss'))}${prop('E', 'material', 'E', u.modulus)}${prop('Yield stress', 'material', 'fy', u.stress)}${prop('Density', 'material', 'density', u.density)}
+    <h2>Section</h2>${p.row('Preset', sectionMenu(p, ...sec, mat, e0.kind === 'truss'))}${prop('A', 'section', 'A', u.area)}${prop('I', 'section', 'I', u.inertia)}${prop('Depth', 'section', 'depth', u.small)}${prop('Plastic Z', 'section', 'Z', u.modulusZ)}
     ${p.button(`Use for every ${e0.kind === 'truss' ? 'truss' : 'beam / frame'} member`, () => { edit(null, m => { for (const e of m.members) if (e.kind === q().kind) { e.material = C.clone(q().material); e.section = C.clone(q().section); } }); toast('Applied'); }, 'full')}
     <h2>Line loads</h2>${e0.distributed.map(d => list('distributed', d.id, item => p.num(`At ${nl(e0.i)}`, u.line, () => item(q()).w1, v => editMember(id, d.id + 'a', e => { item(e).w1 = v; }), true) + p.num(`At ${nl(e0.j)}`, u.line, () => item(q()).w2, v => editMember(id, d.id + 'b', e => { item(e).w2 = v; }), true))).join('')}
     <p class="note">Per unit of member length. Negative acts down or left.</p>${p.button('Add line load', () => editMember(id, null, e => e.distributed.push(C.distributed('globalY', -S.line))), 'full')}
@@ -1396,10 +1914,11 @@ function memberForm(p, id) {
 }
 function memberResults(p, id) {
   const r = () => R.solution.members.get(id), u = U(), clean = (q, v) => q === 'deflection' ? v : tidy(v);
-  const plot = (name, q) => {
-    const unit = unitOf(q), k = p.add({ update: el => {
-      const e = r(), pts = e.stations().map(s => ({ t: s.x / e.length, v: clean(q, e.value(q, s.x, s.after)) })), lo = Math.min(...pts.map(s => s.v)), hi = Math.max(...pts.map(s => s.v));
-      el.querySelector('b').textContent = show(clean(q, e.value(q, S.station * e.length, S.station === 0)), unit);
+  const sec = () => member(id).section;
+  const plot = (name, q, unit = unitOf(q), of = (e, x, after) => clean(q, e.value(q, x, after))) => {
+    const k = p.add({ update: el => {
+      const e = r(), pts = e.stations().map(s => ({ t: s.x / e.length, v: of(e, s.x, s.after) })), lo = Math.min(...pts.map(s => s.v)), hi = Math.max(...pts.map(s => s.v));
+      el.querySelector('b').textContent = show(of(e, S.station * e.length, S.station === 0), unit);
       el.querySelector('small').textContent = `min ${show(lo, unit, 3)}   max ${show(hi, unit, 3)}`;
       miniPlot(el.querySelector('canvas'), pts, Math.min(lo, 0), Math.max(hi, 0));
     } });
@@ -1408,7 +1927,41 @@ function memberResults(p, id) {
   return `<h2>Results along member</h2>${p.out('Reading at x', () => show(S.station * r().length, u.length, 3))}
     <input type="range" min="0" max="1" step="0.005" aria-label="Position along member" data-k="${p.add({ input: el => setStation(+el.value), update: el => { if (document.activeElement !== el) el.value = S.station; } })}">
     ${plot('Axial N', 'axial')}${plot('Shear V', 'shear')}${plot('Moment M', 'moment')}${plot('Deflection ⟂', 'deflection')}
+    <h2>Stresses along member</h2>${plot('Bending stress, bottom face', null, u.stress, (e, x) => tidy(e.moment(x)) * sec().depth / 2 / sec().I)}
+    ${C.shapeOf(sec()) ? plot('Shear stress, mid-depth', null, u.stress, (e, x, after) => C.shearStress(sec(), tidy(e.shear(x, after)), 0)) : ''}
+    <h2>Across the section at x</h2><div class="plot"><canvas class="cut" data-k="${p.add({ update: el => sectionCut(el, sec(), r(), S.station * r().length) })}"></canvas></div>
+    ${C.shapeOf(sec()) ? '' : '<p class="note">For shear stress, give this member a section with dimensions: Preset → Custom…</p>'}
+    ${R.adv ? '<p class="note">These are elastic formulas. Where the section has yielded they overstate the stress.</p>' : ''}
     ${p.out('Peak stress |N/A| + |Mc/I|', () => show(r().peakStress(member(id).section), u.stress))}<p class="note">Tension and sagging are positive. Drag a plot to read values.</p>`;
+}
+/** Section outline with normal stress (N/A + bending) and shear stress over the depth. */
+function sectionCut(el, sec, r, x) {
+  const w = el.clientWidth, h = 170, d = Math.min(devicePixelRatio || 1, 3), c = el.getContext('2d'), shape = C.shapeOf(sec), unit = U().stress;
+  if (!w) return;
+  el.width = w * d; el.height = h * d; c.scale(d, d); c.font = '500 13px "Hanken Grotesk",system-ui,sans-serif'; c.textBaseline = 'middle';
+  const after = S.station === 0, N = tidy(r.axial(x, after)), M = tidy(r.moment(x)), V = tidy(r.shear(x, after)), H = sec.depth, top = 26, tall = h - 52, y = t => top + (0.5 - t) * tall, col3 = w / 3;
+  const text = (t, X, Y, align = 'center', color = col.ink) => { c.fillStyle = color; c.textAlign = align; c.fillText(t, X, Y); };
+  // outline
+  const s = tall / H, mid = col3 / 2;
+  c.strokeStyle = col.ink; c.lineWidth = 2; c.fillStyle = col.grid5; c.beginPath();
+  if (!shape) c.rect(mid - 12, y(0.5), 24, tall);
+  else if (shape.kind === 'Round bar' || shape.kind === 'Pipe') { c.arc(mid, y(0), tall / 2, 0, 7); if (shape.t) { c.moveTo(mid + tall / 2 - shape.t * s, y(0)); c.arc(mid, y(0), tall / 2 - shape.t * s, 0, 7, true); } }
+  else {
+    const k = Math.min(s, (col3 - 12) / shape.b), b = shape.b * k / 2, t = Math.max(2, (shape.t ?? 0) * s), tw = Math.max(1, (shape.tw ?? 0) * k / 2), a = y(0.5), z = y(-0.5);
+    if (shape.kind === 'I-shape') [[-b, a], [b, a], [b, a + t], [tw, a + t], [tw, z - t], [b, z - t], [b, z], [-b, z], [-b, z - t], [-tw, z - t], [-tw, a + t], [-b, a + t]].forEach(([X, Y], i) => i ? c.lineTo(mid + X, Y) : c.moveTo(mid + X, Y)), c.closePath();
+    else { c.rect(mid - b, a, 2 * b, tall); if (shape.kind === 'Box') c.rect(mid - b + t, a + t, 2 * (b - t), tall - 2 * t); }
+  }
+  c.fill('evenodd'); c.lineWidth = 1.2; c.stroke();
+  // profiles
+  const profile = (x0, f, title) => {
+    const pts = Array.from({ length: 81 }, (_, k) => { const t = -0.49999 + 0.99998 * k / 80; return { t, v: f(t * H) }; }), peak = Math.max(1e-9 * unit[1], ...pts.map(p => Math.abs(p.v))), half = col3 / 2 - 14, X = v => x0 + v / peak * half;
+    for (const [color, keep] of [[col.pos, v => Math.max(v, 0)], [col.neg, v => Math.min(v, 0)]]) { trace(c, [{ x: x0, y: y(-0.5) }, ...pts.map(p => ({ x: X(keep(p.v)), y: y(p.t) })), { x: x0, y: y(0.5) }], true); c.globalAlpha = 0.25; c.fillStyle = color; c.fill(); c.globalAlpha = 1; c.strokeStyle = color; c.lineWidth = 1.5; if (pts.some(p => Math.abs(keep(p.v)) > 1e-6 * peak)) c.stroke(); }
+    trace(c, [{ x: x0, y: y(0.5) }, { x: x0, y: y(-0.5) }]); c.strokeStyle = col.muted; c.lineWidth = 1; c.stroke(); text(title, x0, 9, 'center', col.muted);
+  };
+  text('Section', mid, 9, 'center', col.muted);
+  const normal = z => C.normalStress(sec, N, M, z), value = v => num(v / unit[1], 3);
+  profile(col3 * 1.5, normal, `Normal, ${unit[0]}`); text(value(normal(H / 2)), col3 * 1.5, y(0.5) - 0 + 8, 'center'); text(value(normal(-H / 2)), col3 * 1.5, y(-0.5) + 12, 'center');
+  if (shape) { profile(col3 * 2.5, z => C.shearStress(sec, V, z), `Shear, ${unit[0]}`); text(value(C.shearStress(sec, V, 0)), col3 * 2.5, y(-0.5) + 12, 'center'); }
 }
 function miniPlot(el, pts, lo, hi) {
   const w = el.clientWidth, h = 46, d = Math.min(devicePixelRatio || 1, 3), c = el.getContext('2d');
@@ -1421,12 +1974,13 @@ function miniPlot(el, pts, lo, hi) {
   trace(c, [{ x: S.station * w, y: 0 }, { x: S.station * w, y: h }]); c.strokeStyle = col.ink; c.stroke();
 }
 let scrub = false;
-const scrubTo = e => { const r = e.target.getBoundingClientRect(); setStation((e.clientX - r.left) / r.width); };
-$('side').addEventListener('pointerdown', e => { if ('scrub' in e.target.dataset) { scrub = true; scrubTo(e); } });
-$('side').addEventListener('pointermove', e => { if (scrub && 'scrub' in e.target.dataset) scrubTo(e); });
+const scrubTo = e => { const r = e.target.getBoundingClientRect(); if ('curve' in e.target.dataset) { pause(); const x = e.clientX - r.left, xs = e.target.xs ?? []; return setStep(xs.reduce((b, v, k) => Math.abs(v - x) < Math.abs(xs[b] - x) ? k : b, 0)); } setStation((e.clientX - r.left) / r.width); };
+$('side').addEventListener('pointerdown', e => { if ('scrub' in e.target.dataset || 'curve' in e.target.dataset) { scrub = true; scrubTo(e); } });
+$('side').addEventListener('pointermove', e => { if (scrub && ('scrub' in e.target.dataset || 'curve' in e.target.dataset)) scrubTo(e); });
 for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => { scrub = false; });
 
 function movingForm(p) {
+  if (advanced()) return `<h2>Moving load</h2><p class="note">Moving loads work with linear static analysis.</p>${p.button('Switch to linear static', () => { editAnalysis(null, a => { a.type = 'linear'; }); if (S.solved) solveNow(); }, 'full')}`;
   const t0 = S.model.moving, t = () => S.model.moving, u = U();
   if (!t0) return `<h2>Moving load</h2><p class="note">Choose a train above, then tap a member. The load follows the line of members through it.</p>`;
   const item = (m, id) => m.axles.find(a => a.id === id);
@@ -1448,22 +2002,76 @@ function movingForm(p) {
     ${p.button('Remove moving load', () => edit(null, m => { delete m.moving; }), 'full del')}`;
 }
 
+const elasticNames = () => [...new Set(S.model.members.filter(q => !C.yieldStress(q.material)).map(q => q.material.name))];
+function analysisForm(p) {
+  const a0 = settings(), a = settings, u = U(), set = (k, key) => v => editAnalysis(key ? k : null, e => { e[k] = v; }), adv = () => R.adv;
+  let h = `<h2>Analysis</h2>${p.row('Type', p.select('Type', [['linear', 'Linear static'], ['nonlinear', 'Nonlinear static'], ['pushover', 'Pushover']], () => a().type, v => {
+    editAnalysis(null, e => { e.type = v; }); if (v !== 'linear') S.envelopeView = false; if (S.solved) solveNow();
+  }))}`;
+  if (a0.type === 'linear') return h + '<p class="note">One solve at the drawn loads, updated as you edit. Assumes small movements and material that never yields. Moving loads, envelopes and influence lines work with this type.</p>' + (S.solved ? '' : p.button('Solve', solveNow, 'full go'));
+  if (a0.type === 'nonlinear') h += p.num('Load multiplier', TIMES, () => a().factor, v => { if (v > 0) set('factor', 1)(v); });
+  else h += p.row('Push', p.select('Push', [['triangular', 'Sideways, more at the top'], ['uniform', 'Sideways, equal at each node'], ['loads', 'Scale the drawn loads']], () => a().pattern, set('pattern')))
+    + p.num(a0.pattern === 'loads' ? 'Push to, % of size' : 'Push to, % of height', PERCENT, () => a().drift, v => { if (v > 0 && v <= 1) set('drift', 1)(v); })
+    + p.row('Follow node', p.select('Follow node', [['0', 'Automatic'], ...S.model.nodes.map(n => [String(n.id), nl(n.id)])], () => String(a().track), v => set('track')(+v)));
+  h += p.toggle('Large movements (P-Δ)', () => a().large, set('large')) + p.toggle('Yielding (plastic hinges)', () => a().plastic, set('plastic'));
+  if (a0.plastic) h += p.num('Hardening', PERCENT, () => a().hardening, v => { if (v >= 0 && v < 0.5) set('hardening', 1)(Math.max(v, 1e-6)); });
+  if (!S.solved) h += p.button(a0.type === 'pushover' ? 'Run pushover' : 'Run nonlinear analysis', solveNow, 'full go');
+  if (R.progress != null) h += p.out('Running', () => `${Math.round((R.progress ?? 0) * 100)} %`);
+  if (adv()) {
+    const r = adv(), axis = r.control % 3, own = r.type === 'nonlinear' || r.own, n = Math.floor(r.control / 3), place = S.model.nodes[n] ? nl(S.model.nodes[n].id) : 'the span', fw = v => own ? `×${num(v, 3)}` : show(v, u.force, 4);
+    h += '<h2>Result</h2>';
+    if (r.type === 'nonlinear') h += r.reached ? (r.events.length ? `<p><b>It reaches ×${num(r.target, 3)}, but only after yielding.</b> Check the movement below before relying on it.</p>` : `<p>It carries the full load, ×${num(r.target, 3)}${settings().plastic ? ', without yielding' : ''}.</p>`) : `<p><b>It carries only ×${num(r.limit, 3)} of the load.</b> Beyond that it ${r.events.length ? 'collapses or moves too far' : 'buckles or moves too far'}.</p>`;
+    if (r.type === 'nonlinear') h += p.out(`Movement at the end, ${place}`, () => show(Math.abs(adv().curve.at(-1)[0]), u.small));
+    else {
+      h += p.out(own ? 'Greatest load' : 'Greatest push', () => fw(adv().curve[adv().peak][1])) + p.out(`Movement there, ${place}`, () => show(Math.abs(adv().curve[adv().peak][0]), u.small));
+      if (r.events.length) h += p.out('First yield at', () => fw(adv().curve[adv().events[0].step][1]));
+      if (r.stopped) h += `<p class="note">${esc(r.stopped)}</p>`;
+    }
+    h += `<p class="note chart-y">${own ? 'Load multiplier' : `Sideways push, ${u.force[0]}`}</p><canvas class="curve" data-curve data-k="${p.add({ update: curveChart })}" aria-label="Load against movement"></canvas><p class="note chart-x">${axis ? 'Vertical' : 'Horizontal'} movement of ${place}, ${u.small[0]}. Drag to step through.</p>`;
+    if (r.events.length) h += `<h2>Order of yielding</h2>${r.events.slice(0, 40).map((e, k) => `<button class="gov" data-k="${p.add({ click: () => { pause(); S.sel = { kind: 'member', id: e.member }; S.station = e.at; setStep(e.step); } })}"><span>${k + 1}. ${ml(e.member)}${e.stretch ? ' yields along its length' : ''}</span><span>${fw(r.curve[e.step][1])}<small>${e.stretch ? 'axial' : 'x = ' + show(e.at * C.memberLength(S.model, member(e.member)), u.length, 3)}</small></span></button>`).join('')}`;
+  }
+  const notes = ['Forces, diagrams and the table follow the slider under the drawing.'];
+  if (a0.type === 'pushover' && a0.pattern !== 'loads') notes.push('Drawn loads act first and stay on while the push grows.');
+  if (a0.plastic && elasticNames().length) notes.push(`${elasticNames().join(', ')} stays elastic here because it has no yield stress. Set one in the member panel if that suits it.`);
+  if (S.model.members.some(q => q.kind === 'truss')) notes.push('Truss bars can yield, but buckling of a single bar is not checked.');
+  if (S.model.moving) notes.push('The moving load is left out of this type of analysis.');
+  return h + notes.map(t => `<p class="note">${esc(t)}</p>`).join('');
+}
+const niceStep = v => { const e = 10 ** Math.floor(Math.log10(v)), m = v / e; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * e; };
+function curveChart(el) {
+  const r = R.adv, w = el.clientWidth, h = 190, d = Math.min(devicePixelRatio || 1, 3), c = el.getContext('2d');
+  if (!w || !r) return;
+  el.width = w * d; el.height = h * d; c.scale(d, d); c.font = '500 13px "Hanken Grotesk",system-ui,sans-serif'; c.textBaseline = 'middle';
+  const own = r.type === 'nonlinear' || r.own, fx = U().small[1], fy = own ? 1 : U().force[1], pts = r.curve.map(([x, y]) => ({ x: x / fx, y: y / fy })), flip = Math.abs(Math.min(...pts.map(p => p.x))) > Math.max(...pts.map(p => p.x)) ? -1 : 1;
+  for (const p of pts) p.x *= flip;
+  const x0 = Math.min(0, ...pts.map(p => p.x)), x1 = Math.max(1e-6, ...pts.map(p => p.x)), y1 = Math.max(1e-6, ...pts.map(p => p.y)) * 1.06, L = 42, X = v => L + (v - x0) / (x1 - x0) * (w - L - 12), Y = v => h - 22 - v / y1 * (h - 32);
+  c.fillStyle = col.muted; c.strokeStyle = col.grid5; c.lineWidth = 1;
+  const sy = niceStep(y1 / 4), sx = niceStep((x1 - x0) / 4);
+  c.textAlign = 'right'; for (let v = 0; v <= y1; v += sy) { trace(c, [{ x: L, y: Y(v) }, { x: w - 8, y: Y(v) }]); c.stroke(); c.fillText(num(v, 3), L - 6, Y(v)); }
+  c.textAlign = 'center'; for (let v = Math.ceil(x0 / sx) * sx; v <= x1 * 1.0001; v += sx) c.fillText(num(v * 1, 3), clamp(X(v), L, w - 14), h - 9);
+  trace(c, pts.map(p => ({ x: X(p.x), y: Y(p.y) }))); c.strokeStyle = col.accent; c.lineWidth = 2; c.lineJoin = 'round'; c.stroke();
+  for (const e of r.events) { const p = pts[e.step]; c.beginPath(); c.arc(X(p.x), Y(p.y), 4, 0, 7); c.fillStyle = col.bg; c.fill(); c.strokeStyle = col.bad; c.lineWidth = 2; c.stroke(); }
+  const p = pts[S.step]; c.beginPath(); c.arc(X(p.x), Y(p.y), 6, 0, 7); c.fillStyle = col.accent; c.fill(); c.strokeStyle = col.bg; c.lineWidth = 2; c.stroke();
+  el.xs = pts.map(p => X(p.x));
+}
 function renderKey() {
   const d = S.diagram, sw = (c, t) => `<div><span class="sw" style="background:var(--${c})"></span>${t}</div>`;
   const inf = d === 'Influence', n = inf && S.sel?.kind === 'node' && node(S.sel.id), ready = inf && S.sel && (!n || !C.isFree(n.support));
-  $('key').hidden = !R.solution || d === 'Loads';
+  const hinged = !!R.solution?.hinges?.length, ring = hinged ? '<div><span class="ring"></span>Yielded</div>' : '';
+  $('key').hidden = !R.solution || (d === 'Loads' && !hinged);
   if ($('key').hidden) return;
   const zero = !inf && d !== 'Deflection' && !envelopeOn() && !peakOf(R.solution, DIAGRAMS[d]);
-  keyBox.render([d, envelopeOn(), S.tensionSide, zero, ready, S.sel?.kind, S.sel?.id].join(), p => {
+  keyBox.render([d, envelopeOn(), S.tensionSide, zero, ready, S.sel?.kind, S.sel?.id, hinged].join(), p => {
+    if (d === 'Loads') return ring;
     if (inf) return !ready ? 'Select a member or a supported node to see its influence line.'
       : n ? `<div class="quiet">Reaction at ${nl(n.id)} as a unit load moves along the path</div>${p.seg('Reaction', [['fx', 'Rx'], ['fy', 'Ry'], ['mz', 'Mz']], () => S.infReaction, v => { S.infReaction = v; updateInfluence(); })}`
         : `<div class="quiet">Effect at the marked point of ${ml(S.sel.id)} as a unit load moves along the path</div>${p.seg('Quantity', C.QUANTITIES.map(q => [q, q[0].toUpperCase() + q.slice(1)]), () => S.infQuantity, v => { S.infQuantity = v; updateInfluence(); })}`;
     if (envelopeOn()) return sw('pos', 'Maximum') + sw('neg', 'Minimum') + '<div class="quiet">Over all train positions, fixed loads included</div>';
-    if (d === 'Deflection') return 'Deflected shape, exaggerated';
-    if (zero) return `${d} is zero everywhere`;
-    if (d === 'Axial') return sw('pos', 'Tension') + sw('neg', 'Compression');
-    if (d === 'Shear') return sw('pos', 'Positive shear') + sw('neg', 'Negative shear');
-    return sw('pos', 'Sagging (+)') + sw('neg', 'Hogging (−)') + `<div class="quiet">Drawn on the ${S.tensionSide ? 'tension' : 'compression'} side</div>`;
+    if (d === 'Deflection') return 'Deflected shape, exaggerated' + ring;
+    if (zero) return `${d} is zero everywhere` + ring;
+    if (d === 'Axial') return sw('pos', 'Tension') + sw('neg', 'Compression') + ring;
+    if (d === 'Shear') return sw('pos', 'Positive shear') + sw('neg', 'Negative shear') + ring;
+    return sw('pos', 'Sagging (+)') + sw('neg', 'Hogging (−)') + `<div class="quiet">Drawn on the ${S.tensionSide ? 'tension' : 'compression'} side</div>` + ring;
   });
 }
 
@@ -1474,7 +2082,7 @@ function paint() {
   for (const b of $('rail').children) b.setAttribute('aria-pressed', b.dataset.tool === S.tool);
   $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
   $('table').hidden = !R.solution;
-  $('solve').textContent = S.solved ? 'Clear results' : 'Solve'; $('solve').className = S.solved ? '' : 'go';
+  $('solve').textContent = S.solved ? 'Clear results' : { nonlinear: 'Run nonlinear', pushover: 'Run pushover' }[settings().type] ?? 'Solve'; $('solve').className = S.solved ? '' : 'go';
   $('main').classList.toggle('wide', !S.panel);
   const m = $('msg'), empty = !S.model.members.length && !draft;
   m.hidden = !(R.error || empty); m.className = R.error ? '' : 'tip';
@@ -1484,25 +2092,33 @@ function paint() {
 
 // ---------- Dialogs ----------
 const box = $('dlg');
-function openDialog(build, small = false) { box.className = small ? 'small' : ''; dlg.sig = null; dlg.render(Math.random(), build); if (!box.open) box.showModal(); }
+function openDialog(build, small = false) { box.className = small ? 'small' : ''; document.activeElement?.blur(); dlg.sig = null; dlg.render(Math.random(), build); if (!box.open) { box.showModal(); document.activeElement?.blur(); } } // no field starts focused, so no keyboard pops up
 box.addEventListener('click', e => { if (e.target === box) box.close(); });
 let toastTimer;
 function toast(text) { const t = $('toast'); t.textContent = text; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 2600); }
 
-function shapeDialog(done, kind = 'Rectangle', v = { b: 0.1, h: 0.2, t: 0.01 }) {
-  const flat = kind === 'Rectangle' || kind === 'Box', hollow = kind === 'Box' || kind === 'Pipe', u = U();
-  const ok = () => v.h > 0 && (!flat || v.b > 0) && (!hollow || (v.t > 0 && 2 * v.t <= (flat ? Math.min(v.b, v.h) : v.h)));
-  const sec = () => C.shapes[kind](v.b, v.h, v.t), upd = () => dlg.render(dlg.sig);
-  openDialog(p => `<h2>Section from dimensions</h2>${p.seg('Shape', Object.keys(C.shapes), () => kind, k => shapeDialog(done, k, v))}
-    ${flat ? p.num('Width b', u.small, () => v.b, x => { v.b = x; upd(); }) : ''}${p.num(flat ? 'Depth h' : 'Diameter', u.small, () => v.h, x => { v.h = x; upd(); })}${hollow ? p.num('Wall t', u.small, () => v.t, x => { v.t = x; upd(); }) : ''}
-    ${p.out('A', () => ok() ? show(sec().A, u.area) : '–')}${p.out('I', () => ok() ? show(sec().I, u.inertia) : '–')}
-    <div class="foot">${p.button('Cancel', () => box.close())}${p.button('Use section', () => { if (!ok()) return toast('Check the dimensions'); box.close(); done(sec()); refresh(); }, 'go')}</div>`, true);
+/** Material and section together: E with either cross-section dimensions, or area and I typed in directly. */
+function customDialog(material, section, truss, done, state) {
+  const u = U(), DIRECT = truss ? 'Area only' : 'Area and I', from = C.shapeOf(section), v = state ?? { E: material.E, fy: C.yieldStress(material) ?? 0, density: material.density, name: material.name, kind: from?.kind ?? DIRECT, b: 0.2, h: section.depth, t: 0.01, tw: 0.008, A: section.A, I: section.I, depth: section.depth, ...from };
+  const kinds = [...C.SHAPES, DIRECT], direct = v.kind === DIRECT, flat = ['Rectangle', 'I-shape', 'Box'].includes(v.kind), walled = ['I-shape', 'Box', 'Pipe'].includes(v.kind), web = v.kind === 'I-shape';
+  const problem = () => !(v.E > 0) ? 'E must be more than zero' : direct ? (v.A > 0 && (truss || (v.I > 0 && v.depth > 0)) ? null : 'Enter sizes above zero')
+    : !(v.h > 0 && (!flat || v.b > 0) && (!walled || v.t > 0) && (!web || v.tw > 0)) ? 'Enter sizes above zero' : (walled && 2 * v.t > (v.kind === 'Box' ? Math.min(v.b, v.h) : v.h)) || (web && v.tw > v.b) ? 'The walls are too thick for this size' : null;
+  const size = () => [flat ? v.b : null, v.h].filter(e => e != null).map(e => num(e / u.small[1], 3)).join('×');
+  const sec = () => direct ? (truss ? { name: 'Custom', A: v.A, I: v.A ** 2 / 12, depth: Math.sqrt(v.A) } : { name: 'Custom', A: v.A, I: v.I, depth: v.depth }) : { ...C.shaped(v.kind, v.b, v.h, v.t, v.tw), name: `${v.kind} ${size()} ${u.small[0]}` };
+  const field = (name, k, unit) => p => p.num(name, unit, () => v[k], x => { v[k] = x; if (['E', 'fy', 'density'].includes(k)) v.name = 'Custom'; dlg.render(dlg.sig); });
+  const fields = direct ? [field('Area A', 'A', u.area), ...(truss ? [] : [field('I', 'I', u.inertia), field('Depth', 'depth', u.small)])]
+    : [...(flat ? [field('Width', 'b', u.small)] : []), field(flat ? 'Depth' : 'Diameter', 'h', u.small), ...(walled ? [field(web ? 'Flange thickness' : 'Wall thickness', 't', u.small)] : []), ...(web ? [field('Web thickness', 'tw', u.small)] : [])];
+  openDialog(p => `<h2>Material</h2>${field('E', 'E', u.modulus)(p)}${field('Yield stress (0 = none)', 'fy', u.stress)(p)}${field('Density', 'density', u.density)(p)}
+    <h2>Cross-section</h2>${p.row('Shape', p.select('Shape', kinds, () => v.kind, k => customDialog(material, section, truss, done, { ...v, kind: k })))}${fields.map(f => f(p)).join('')}
+    ${direct ? '' : p.out('Area A', () => problem() ? '–' : show(sec().A, u.area)) + p.out('I', () => problem() ? '–' : show(sec().I, u.inertia))}
+    <p class="note" data-k="${p.add({ update: el => { el.textContent = problem() ?? ''; } })}"></p>
+    <div class="foot">${p.button('Cancel', () => box.close())}${p.button('Use these', () => { if (problem()) return toast(problem()); box.close(); const m = { name: v.name, E: v.E, density: v.density }; if (v.fy > 0) m.fy = v.fy; done(m, sec()); refresh(); }, 'go')}</div>`, true);
 }
 
 function tableDialog() {
   const s = R.solution, m = S.model, u = U();
   if (!s) return;
-  const now = R.path ? ' at the current train position' : '', f = (v, unit) => num(tidy(v) / unit[1]);
+  const now = R.adv ? ' at the current step' : R.path ? ' at the current train position' : '', f = (v, unit) => num(tidy(v) / unit[1]);
   const table = (title, head, rows) => rows.length ? `<h2>${title}</h2><div class="scroll"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '';
   const fm = `${u.force[0]}, ${u.moment[0]}`, e = R.envelope;
   openDialog(p => table(`Reactions${now} (${fm})`, ['Node', 'Rx', 'Ry', 'Mz'], m.nodes.filter(n => s.reactions.has(n.id)).map(n => { const r = s.reactions.get(n.id); return [nl(n.id), f(r.fx, u.force), f(r.fy, u.force), f(r.mz, u.moment)]; }))
@@ -1520,7 +2136,7 @@ function openProject(raw) {
   S.units = UNITS[raw.units] ? raw.units : S.units; S.grid = U().grid;
   load(m);
 }
-const KEEP = ['units', 'grid', 'snap', 'pencilOnly', 'size', 'tensionSide', 'reactions', 'solved', 'diagram', 'panel'], STORE = 'framelab.v1';
+const KEEP = ['units', 'grid', 'snap', 'pencilOnly', 'size', 'tensionSide', 'reactions', 'shapeOn', 'solved', 'diagram', 'panel'], STORE = 'framelab.v1';
 const state = () => ({ ...project(), prefs: Object.fromEntries(KEEP.map(k => [k, S[k]])) });
 let saveTimer, cloudTimer, keptLocally = false; // keptLocally: this browser already held a structure
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(writeLocal, 300); clearTimeout(cloudTimer); cloudTimer = setTimeout(writeCloud, 2500); }
@@ -1564,7 +2180,7 @@ $('pick').addEventListener('change', async e => {
   try { openProject(JSON.parse(await file.text())); toast('Opened'); } catch { toast('That file is not a FrameLab structure'); }
 });
 function fileDialog() {
-  openDialog(p => `<h2>Start from</h2><div class="menu">${p.button('Blank sheet', () => { box.close(); clearResults(); load(C.newModel()); })}${Object.keys(C.examples).map(k => p.button(k, () => { box.close(); load(C.examples[k]()); if (S.solved && !R.error && (S.diagram === 'Moment' || S.diagram === 'Axial')) { S.diagram = 'Loads'; solveNow(); } })).join('')}</div>
+  openDialog(p => `<h2>Start from</h2><div class="menu">${p.button('Blank sheet', () => { box.close(); clearResults(); load(C.newModel()); })}${Object.keys(C.examples).map(k => p.button(k, () => { box.close(); load(C.examples[k]()); if (S.solved && !advanced() && !R.error && (S.diagram === 'Moment' || S.diagram === 'Axial')) { S.diagram = 'Loads'; solveNow(); } })).join('')}</div>
     <h2>File on this device</h2><div class="menu">${p.button('Open…', () => { box.close(); $('pick').click(); })}${p.button('Download', () => { box.close(); download(); })}</div>
     ${cloud ? `<h2>My structures</h2><p class="note">Saved to your account. Only you can see them.</p><div class="row"><label for="sname">Name</label><input type="text" id="sname" maxlength="60" autocomplete="off" style="width:200px;text-align:left">${p.button('Save', saveCloud, 'go')}</div><div id="mine"><p class="note">Loading…</p></div>` : '<p class="note">Your current structure is kept in this browser. Download a copy to keep it safe.</p>'}
     <div class="foot">${p.button('Close', () => box.close())}</div>`, !cloud);
@@ -1599,7 +2215,7 @@ async function listCloud() {
 
 // ---------- Start ----------
 $('rail').innerHTML = Object.entries(TOOLS).map(([t, [icon]]) => `<button data-tool="${t}"><svg viewBox="0 0 24 24">${icon}</svg>${t}</button>`).join('');
-$('rail').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.tool = b.dataset.tool; draft = null; refresh(); } });
+$('rail').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.tool = b.dataset.tool; draft = null; if (S.tool === 'Analysis') S.panel = true; refresh(); } });
 $('undo').onclick = () => step(undo, redo); $('redo').onclick = () => step(redo, undo);
 $('solve').onclick = () => S.solved ? clearResults() : solveNow();
 $('table').onclick = tableDialog; $('file').onclick = fileDialog; $('fit').onclick = fit;
@@ -1616,7 +2232,7 @@ function restore(saved) {
 }
 function begin() {
   updatePath(); S.place.s = run() / 2;
-  if (S.solved) { analyze(); updateInfluence(); }
+  if (S.solved) { if (advanced()) runAdvanced(); else { analyze(); updateInfluence(); } }
   refresh();
 }
 function start(hot) {
